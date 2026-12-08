@@ -1,21 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72" width="256" height="256">
   <defs>
-    <linearGradient id="left" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FDE3A0"/>
-      <stop offset="1" stop-color="#E8A93B"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2368C4"/>
+      <stop offset="0.5" stop-color="#1A5DBE"/>
+      <stop offset="1" stop-color="#1146AC"/>
     </linearGradient>
-    <linearGradient id="right" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#C98425"/>
-      <stop offset="1" stop-color="#8A4A0C"/>
-    </linearGradient>
-    <clipPath id="v"><path d="M10 16 L23 16 L36 42 L49 16 L62 16 L36 68 Z"/></clipPath>
-    <clipPath id="leftHalf"><rect x="0" y="0" width="36" height="72"/></clipPath>
+    <filter id="sh" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="1.5" dy="2" stdDeviation="1.5" flood-color="#061E3C" flood-opacity="0.45"/>
+    </filter>
   </defs>
-  <rect width="72" height="72" rx="16" fill="#185FA5"/>
-  <g clip-path="url(#v)">
-    <rect x="0" y="0" width="36" height="72" fill="url(#left)"/>
-    <rect x="36" y="0" width="36" height="72" fill="url(#right)"/>
-    <rect x="34.5" y="0" width="3" height="72" fill="#854F0B"/>
-    <g clip-path="url(#leftHalf)"><path d="M4 -4 L14 -4 L44 76 L34 76 Z" fill="#FFF6DC" opacity="0.47"/></g>
+  <rect x="20" y="11.5" width="50" height="13" rx="3" fill="#A8D6F6"/>
+  <rect x="20" y="29.5" width="50" height="13" rx="3" fill="#5BA5E3"/>
+  <rect x="20" y="47.5" width="50" height="13" rx="3" fill="#1A5DBE"/>
+  <g filter="url(#sh)"><rect x="5" y="18" width="36" height="36" rx="8" fill="url(#tile)"/></g>
+  <path d="M10 23 L17 23 L23 36 L29 23 L36 23 L23 49 Z" fill="#FFFFFF"/>
+  <g filter="url(#sh)">
+    <path d="M52 22.5 L62 22.5 L57 32.5 Z" fill="#103F91"/>
+    <path d="M52 40.5 L62 40.5 L57 50.5 Z" fill="#103F91"/>
   </g>
 </svg>
