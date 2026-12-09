@@ -638,7 +638,8 @@ public static class VsdxParser
         double scaleSx = 1, double scaleSy = 1,
         IReadOnlyDictionary<string, XElement>? charOverrides = null,
         IReadOnlyDictionary<string, XElement>? dimOverrides = null,
-        IReadOnlyDictionary<string, XElement>? lineWeightOverrides = null)
+        IReadOnlyDictionary<string, XElement>? lineWeightOverrides = null,
+        IReadOnlyDictionary<string, XElement>? colorOverrides = null)
     {
         // ---- 嵌入图片（Foreign 形状，如组织图里的照片）----
         if ((string?)shape.Attribute("Type") == "Foreign")
@@ -674,6 +675,22 @@ public static class VsdxParser
             var kidChars = BuildCharOverrides(shape);
             var kidDims = BuildDimensionOverrides(shape);
             var kidLw = BuildLineWeightOverrides(shape);
+            var kidColors = BuildColorOverrides(shape);
+            // Del='1' 的 MasterShape 墓碑：Visio 用它标记「母版该子形状在此实例中已删除」，
+            // 对应的母版形状必须跳过。network_topology 的图例里删掉的是 "No symbols exist"
+            // 提示框——若不跳过，它会盖住下半部分数据行（布局/行内容全部看不见）。
+            HashSet<string>? deletedIds = null;
+            foreach (var c in shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Shapes")
+                         ?.Elements().Where(e => e.Name.LocalName == "Shape" &&
+                                                (string?)e.Attribute("Del") == "1") ?? Enumerable.Empty<XElement>())
+            {
+                var dm = (string?)c.Attribute("MasterShape");
+                if (!string.IsNullOrEmpty(dm))
+                {
+                    deletedIds ??= new HashSet<string>(StringComparer.Ordinal);
+                    deletedIds.Add(dm!);
+                }
+            }
             // 动态连接线（1-D 形状）：看到 Begin/End 就直接连两端点，别用母版里的 "⊔" 占位几何。
             // 但 1-D 形状也可能自带真实几何（弧形墙的实例子形状带完整弧线），
             // 那种情况画成直线会把弧线丢掉，必须继续走几何渲染。
@@ -808,7 +825,7 @@ public static class VsdxParser
                         isRoot: child == mrootEl, instanceStyle: instStyle, imageOverrides: kidImages,
                         fieldOverrides: kidFields, geomOverrides: kidGeom, scaleSx: sx, scaleSy: sy,
                         charOverrides: kidChars, dimOverrides: kidDims, lineWeightOverrides: kidLw,
-                        stateOverrides: shape);
+                        stateOverrides: shape, colorOverrides: kidColors, deletedIds: deletedIds);
             }
             _headingTopScreen = prevTop;
 
@@ -935,6 +952,17 @@ public static class VsdxParser
                 ? inherited.LineColor : null;
             if (fill != null || line != null) style2 = style2.WithColors(fill, line);
         }
+        // 母版子形状按 MasterShape 被实例显式改写颜色时（network_topology 设备衬板的
+        // #ffffff），取实例缓存值；只作用于母版里 THEMEVAL 驱动的颜色单元格。
+        var colorKey = (string?)shape.Attribute("ID");
+        if (colorOverrides != null && colorKey != null && colorOverrides.TryGetValue(colorKey, out var ci))
+        {
+            string? fill = CellFormulaContains(shape, "FillForegnd", "THEMEVAL")
+                ? GetColor(ci, "FillForegnd", null) : null;
+            string? line = CellFormulaContains(shape, "LineColor", "THEMEVAL")
+                ? GetColor(ci, "LineColor", null) : null;
+            if (fill != null || line != null) style2 = style2.WithColors(fill, line);
+        }
         if (TryRenderConnector(shape, null, parentM, style2, page)) return;
 
         // 容器/泳道的标题条：几何与标题文字都不做纵向拉伸，然后整体贴到容器顶边。
@@ -1030,9 +1058,26 @@ public static class VsdxParser
         var M = Affine.Compose(parentM, Affine.MakePlacement(px, py, lx, ly, a, 1, 1,
             FlipSign(shape, "FlipX"), FlipSign(shape, "FlipY")));
 
+        // 图片在形状框内的实际矩形由 ImgOffsetX/Y + ImgWidth/ImgHeight 给出（Visio 的
+        // Foreign 单元格）：图例里的图标只占表格单元格中间一小块，若按整个形状框铺满，
+        // 图标会被放大 2~8 倍、挤到相邻列。缺失这些单元格时退回整框（组织图照片）。
+        double imgW = GetDimPreferCache(shape, "ImgWidth", inh, 0);
+        double imgH = GetDimPreferCache(shape, "ImgHeight", inh, 0);
+        double offX = GetDimPreferCache(shape, "ImgOffsetX", inh, 0);
+        double offY = GetDimPreferCache(shape, "ImgOffsetY", inh, 0);
+        double rx0, ry0, rx1, ry1;
+        if (imgW > 1e-9 && imgH > 1e-9)
+        {
+            rx0 = offX; ry0 = offY; rx1 = offX + imgW; ry1 = offY + imgH;
+        }
+        else
+        {
+            rx0 = 0; ry0 = 0; rx1 = w; ry1 = h;
+        }
+
         // 取四角包围盒（本场景图片均不旋转，等价于直接矩形）
         double minX = double.MaxValue, minY = double.MaxValue, maxX = -double.MaxValue, maxY = -double.MaxValue;
-        foreach (var (cx, cy) in new[] { (0.0, 0.0), (w, 0.0), (0.0, h), (w, h) })
+        foreach (var (cx, cy) in new[] { (rx0, ry0), (rx1, ry0), (rx0, ry1), (rx1, ry1) })
         {
             var p = M.Apply(cx, cy);
             double sx = p.X, sy = page.Height - p.Y;
@@ -1046,7 +1091,7 @@ public static class VsdxParser
             var dw = inh != null ? GetDim(inh, "Width", null, -1).ToString("0.###", CultureInfo.InvariantCulture) : "-";
             Console.Error.WriteLine($"  [image] ID={shape.Attribute("ID")?.Value} inheritedID={inh?.Attribute("ID")?.Value ?? "-"} " +
                                     $"cellW={CellRaw(shape, "Width") ?? "-"}/{iw} dimW={dw} " +
-                                    $"part={part} w={w:0.###} h={h:0.###} " +
+                                    $"part={part} w={w:0.###} h={h:0.###} img={imgW:0.###}x{imgH:0.###} " +
                                     $"box={maxX - minX:0.###}x{maxY - minY:0.###} at=({minX:0.###},{minY:0.###})");
         }
 
@@ -1054,7 +1099,9 @@ public static class VsdxParser
         {
             Data = data,
             Mime = part.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
-                   part.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase) ? "image/jpeg" : "image/png",
+                   part.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase) ? "image/jpeg" :
+                   part.EndsWith(".emf", StringComparison.OrdinalIgnoreCase) ||
+                   part.EndsWith(".wmf", StringComparison.OrdinalIgnoreCase) ? "image/x-emf" : "image/png",
             X = minX,
             Y = minY,
             W = maxX - minX,
@@ -1558,7 +1605,12 @@ public static class VsdxParser
     {
         var v = el.Elements().FirstOrDefault(c =>
             c.Name.LocalName == "Cell" && (string?)c.Attribute("N") == name)?.Attribute("V")?.Value;
-        return v != null && v.TrimStart().StartsWith("#");
+        if (v == null) return false;
+        v = v.Trim();
+        // V='Themed' 是 Visio 对 THEMEVAL(...) 求值结果的另一种缓存写法（常见于
+        // IF(LUMDIFF(...),TINT(THEMEVAL(),50),THEMEVAL()) 这类公式）。它和字面 #RRGGBB
+        // 一样是「主题驱动色」，实例的求值结果才是真正要显示的颜色，必须允许覆盖。
+        return v.StartsWith("#") || v.Equals("Themed", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsHeadingShape(XElement shape)    {
@@ -1583,8 +1635,13 @@ public static class VsdxParser
         IReadOnlyDictionary<string, XElement>? charOverrides = null,
         IReadOnlyDictionary<string, XElement>? dimOverrides = null,
         IReadOnlyDictionary<string, XElement>? lineWeightOverrides = null,
-        XElement? stateOverrides = null)
+        XElement? stateOverrides = null,
+        IReadOnlyDictionary<string, XElement>? colorOverrides = null,
+        IReadOnlyCollection<string>? deletedIds = null)
     {
+        // 实例里带 Del='1' MasterShape=K 墓碑对应的母版形状 K 不渲染。
+        var ownId0 = (string?)shape.Attribute("ID");
+        if (ownId0 != null && deletedIds != null && deletedIds.Contains(ownId0)) return;
         if ((string?)shape.Attribute("Type") == "Foreign")
         {
             RenderMasterImage(shape, M, page, masterId, masters, imageOverrides);
@@ -1596,6 +1653,7 @@ public static class VsdxParser
         shape = ApplyDimensionOverride(shape, dimOverrides, scaleSx, scaleSy);
 
         var style = ReadStyle(shape, inherited, null);
+        var selfId = (string?)shape.Attribute("ID");
         // 用户在实例子形状上改过的线宽会被 Visio 缓存进实例（母版仍是旧值）。
         // 按 MasterShape 精确匹配套用，只有实例显式写了 LineWeight 才生效——
         // 避免全局继承实例线宽破坏 timeline / 2_v2 等文档。
@@ -1638,6 +1696,24 @@ public static class VsdxParser
                 if (instanceStyle.LineTrans.HasValue) style.LineTrans = instanceStyle.LineTrans;
             }
         }
+        // 实例子形状按 MasterShape 写死的填充/线条色（V 是字面 #RRGGBB）优先于母版缓存。
+        // 母版里带 THEMEVAL 的单元格缓存的是默认主题色，Visio 在实例上下文求值后把真实
+        // 颜色缓存到实例里；只在这种「主题驱动」的母版单元格上套用，写死的 GUARD(RGB(...))
+        // 装饰色保持母版原值，避免误伤 orgchart 白底条等确定色。
+        if (colorOverrides != null && selfId != null &&
+            colorOverrides.TryGetValue(selfId, out var colorInst))
+        {
+            string? iFill = CellFormulaContains(shape, "FillForegnd", "THEMEVAL")
+                ? GetColor(colorInst, "FillForegnd", null) : null;
+            string? iLine = CellFormulaContains(shape, "LineColor", "THEMEVAL")
+                ? GetColor(colorInst, "LineColor", null) : null;
+            if (iFill != null || iLine != null)
+            {
+                if (Trace)
+                    Console.Error.WriteLine($"  [colorov] ID={selfId} fill={iFill ?? "-"} line={iLine ?? "-"}");
+                style = style.WithColors(iFill, iLine);
+            }
+        }
         bool heading = IsHeadingShape(shape);
         // 标题条本身以及它的标题文字都放在「未纵向拉伸」的坐标系里，
         // 之后整体平移到容器顶边（见下面的 _headingTopScreen 对齐）。
@@ -1647,7 +1723,6 @@ public static class VsdxParser
 
         // 实例子形状改写了本子形状的几何（如弧形墙）：用实例几何并抵消母版缩放。
         // 实例几何行的 V 已按实例宽度求值（340in 的弧），直接套 M 的 sx 会被再放大一次。
-        var selfId = (string?)shape.Attribute("ID");
         XElement? geomOv = null;
         if (geomOverrides != null && selfId != null) geomOverrides.TryGetValue(selfId, out geomOv);
         if (SuppressInstanceOverrides(shape)) geomOv = null;
@@ -1675,13 +1750,16 @@ public static class VsdxParser
                 stateSrc: useGeomOverride ? null : stateOverrides);
             foreach (var ch in sub.Elements().Where(e => e.Name.LocalName == "Shape"))
             {
+                // 实例中用 Del='1' MasterShape=K 标记删除的母版形状不绘制。
+                var chId = (string?)ch.Attribute("ID");
+                if (chId != null && deletedIds != null && deletedIds.Contains(chId)) continue;
                 // 母版内的 Foreign 子形状要用母版自己的 rels 找图片；
                 // 直接交给 RenderShape 会错用页面 rels，rId 指向别处或干脆找不到。
                 if ((string?)ch.Attribute("Type") == "Foreign")
                     RenderMasterImage(ch, Mh, page, masterId, masters, imageOverrides);
                 else RenderShape(ch, Mh, masters, page, style, masterId, textOverrides,
                          fieldOverrides, geomOverrides, scaleSx, scaleSy, charOverrides, dimOverrides,
-                         lineWeightOverrides);
+                         lineWeightOverrides, colorOverrides);
             }
         }
         else
@@ -1748,7 +1826,12 @@ public static class VsdxParser
         var kids = shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Shapes");
         if (kids == null) return null;
         Dictionary<string, XElement>? map = null;
-        var children = kids.Elements().Where(e => e.Name.LocalName == "Shape").ToList();
+        // Del='1' 是 Visio 写到实例里的「墓碑」——标记母版某个子形状在此实例中已删除，
+        // 它本身没有 Cell，绝不能当成真实子形状参与覆盖（更不能被下面的高度补齐公式
+        // 算出 residual 塞进 map，否则 network_topology 的 "No symbols exist" 提示框
+        // 会被拉成 1.35in 的白块盖住图例下半部分）。
+        var children = kids.Elements().Where(e => e.Name.LocalName == "Shape" &&
+                                                  (string?)e.Attribute("Del") != "1").ToList();
         foreach (var c in children)
         {
             var ms = (string?)c.Attribute("MasterShape");
@@ -1849,6 +1932,14 @@ public static class VsdxParser
         double syLocal = rotated ? sx : sy;
 
         var clone = new XElement(shape);
+        // 顶/左对齐的 LocPin 常写成 LocPinY=Height / LocPinX=Width（文本框、表格单元格）。
+        // 实例把 Height 改写后，LocPin 必须跟着新的本地高度走；否则母版缓存的旧高度
+        // 再经 sy 缩放，形状整体下移约 (H_inst - H_m)/2 —— 图例表头正好压住第一行数据。
+        double oldW = GetDim(shape, "Width", null, 0);
+        double oldH = GetDim(shape, "Height", null, 0);
+        double oldLx = GetDim(shape, "LocPinX", null, 0);
+        double oldLy = GetDim(shape, "LocPinY", null, 0);
+        double newW = oldW, newH = oldH;
         foreach (var cell in src.Elements().Where(e => e.Name.LocalName == "Cell"))
         {
             var name = (string?)cell.Attribute("N");
@@ -1858,6 +1949,8 @@ public static class VsdxParser
             bool xAxis = name.EndsWith("X", StringComparison.Ordinal) ||
                          name == "Width" || name == "TxtWidth";
             double local = val / (xAxis ? sxLocal : syLocal);
+            if (name == "Width") newW = local;
+            if (name == "Height") newH = local;
             var target = clone.Elements().FirstOrDefault(e =>
                 e.Name.LocalName == "Cell" && (string?)e.Attribute("N") == name);
             if (target == null)
@@ -1868,6 +1961,29 @@ public static class VsdxParser
             target.SetAttributeValue("V", local.ToString("0.################", CultureInfo.InvariantCulture));
             if ((string?)target.Attribute("U") != null) target.SetAttributeValue("U", "IN");
         }
+        // 只在母版 LocPin 明确贴着旧尺寸（顶/左对齐）时同步；居中锚点不受影响。
+        void SyncLoc(string name, double oldSize, double newSize, double loc)
+        {
+            if (oldSize <= 1e-9 || Math.Abs(loc - oldSize) > 1e-3) return;
+            var t = clone.Elements().FirstOrDefault(e =>
+                e.Name.LocalName == "Cell" && (string?)e.Attribute("N") == name);
+            if (t == null)
+            {
+                t = new XElement("Cell", new XAttribute("N", name));
+                clone.Add(t);
+            }
+            // 实例若已显式给 LocPin，直接用换算后的值，不覆盖。
+            var inst = src.Elements().FirstOrDefault(e =>
+                e.Name.LocalName == "Cell" && (string?)e.Attribute("N") == name);
+            double v = inst != null && double.TryParse((string?)inst.Attribute("V"), NF,
+                           CultureInfo.InvariantCulture, out var iv)
+                ? iv / (name.EndsWith("X", StringComparison.Ordinal) ? sxLocal : syLocal)
+                : newSize;
+            t.SetAttributeValue("V", v.ToString("0.################", CultureInfo.InvariantCulture));
+            if ((string?)t.Attribute("U") != null) t.SetAttributeValue("U", "IN");
+        }
+        SyncLoc("LocPinX", oldW, newW, oldLx);
+        SyncLoc("LocPinY", oldH, newH, oldLy);
 
         // db_schema 的表格分隔线由母版 Geometry1/3 的 NoShow 公式控制：
         //   NoShow = User.DBHideTabLine1 / OR(User.PKCount=-1, User.DBHidePKSeperatorLine)
@@ -2105,6 +2221,34 @@ public static class VsdxParser
 
     /// <summary>收集实例对母版子形状的文字/字符样式覆盖：母版形状 ID → 实例子形状。
     /// 实例可改写文字（姓名）以及 Character 颜色/字号（姓名条用绿字）。</summary>
+    /// <summary>收集实例对母版子形状的颜色覆盖：母版形状 ID → 显式写了 FillForegnd/LineColor
+    /// 的实例子形状。带 THEMEVAL 公式的母版单元格（如设备的主题面板 V='Themed'）在实例
+    /// 上下文中会被 Visio 求值成具体色并缓存到实例里；母版缓存仍是主题默认色，必须按
+    /// MasterShape 精确匹配取实例色，否则所有设备面板都被染成同一个主题蓝。</summary>
+    private static IReadOnlyDictionary<string, XElement>? BuildColorOverrides(XElement shape)
+    {
+        var kids = shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Shapes");
+        if (kids == null) return null;
+        Dictionary<string, XElement>? map = null;
+        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape" &&
+                                                     (string?)e.Attribute("Del") != "1"))
+        {
+            var ms = (string?)c.Attribute("MasterShape");
+            if (string.IsNullOrEmpty(ms)) continue;
+            bool hasColor = c.Elements().Any(e =>
+            {
+                if (e.Name.LocalName != "Cell") return false;
+                var n = (string?)e.Attribute("N");
+                return (n == "FillForegnd" || n == "LineColor" || n == "FillBkgnd") &&
+                       IsLiteralHexCell(c, n!);
+            });
+            if (!hasColor) continue;
+            map ??= new Dictionary<string, XElement>(StringComparer.Ordinal);
+            map[ms!] = c;
+        }
+        return map;
+    }
+
     /// <summary>收集实例对母版子形状的线宽覆盖：母版形状 ID → 显式写了 LineWeight 的实例子形状。
     /// Visio 会把用户在实例上改过的线宽缓存进实例子形状，而母版里仍存旧值（如电路图放大器/
     /// 电阻的 0.0033in 细线 vs 实例 0.0417in 粗线）。全局套用实例线宽会破坏其他文档，
@@ -2114,7 +2258,9 @@ public static class VsdxParser
         var kids = shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Shapes");
         if (kids == null) return null;
         Dictionary<string, XElement>? map = null;
-        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape"))
+        // Del='1' 的墓碑形状（在本实例中已删除的母版子形状标记）不参与任何覆盖。
+        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape" &&
+                                                     (string?)e.Attribute("Del") != "1"))
         {
             var ms = (string?)c.Attribute("MasterShape");
             if (string.IsNullOrEmpty(ms)) continue;
@@ -2133,7 +2279,9 @@ public static class VsdxParser
         var kids = shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Shapes");
         if (kids == null) return null;
         Dictionary<string, XElement>? map = null;
-        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape"))
+        // Del='1' 的墓碑形状（在本实例中已删除的母版子形状标记）不参与任何覆盖。
+        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape" &&
+                                                     (string?)e.Attribute("Del") != "1"))
         {
             var ms = (string?)c.Attribute("MasterShape");
             if (string.IsNullOrEmpty(ms)) continue;
@@ -2153,7 +2301,9 @@ public static class VsdxParser
         var kids = shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Shapes");
         if (kids == null) return null;
         Dictionary<string, XElement>? map = null;
-        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape"))
+        // Del='1' 的墓碑形状（在本实例中已删除的母版子形状标记）不参与任何覆盖。
+        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape" &&
+                                                     (string?)e.Attribute("Del") != "1"))
         {
             var ms = (string?)c.Attribute("MasterShape");
             if (string.IsNullOrEmpty(ms)) continue;
@@ -2173,7 +2323,9 @@ public static class VsdxParser
         var kids = shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Shapes");
         if (kids == null) return null;
         Dictionary<string, XElement>? map = null;
-        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape"))
+        // Del='1' 的墓碑形状（在本实例中已删除的母版子形状标记）不参与任何覆盖。
+        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape" &&
+                                                     (string?)e.Attribute("Del") != "1"))
         {
             var ms = (string?)c.Attribute("MasterShape");
             if (string.IsNullOrEmpty(ms)) continue;
@@ -2235,7 +2387,9 @@ public static class VsdxParser
         var kids = shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Shapes");
         if (kids == null) return null;
         Dictionary<string, string>? map = null;
-        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape"))
+        // Del='1' 的墓碑形状（在本实例中已删除的母版子形状标记）不参与任何覆盖。
+        foreach (var c in kids.Elements().Where(e => e.Name.LocalName == "Shape" &&
+                                                     (string?)e.Attribute("Del") != "1"))
         {
             var ms = (string?)c.Attribute("MasterShape");
             if (string.IsNullOrEmpty(ms)) continue;
@@ -2306,6 +2460,7 @@ public static class VsdxParser
         // 不是英寸偏移量。按英寸累加会把边框画到页面外（曾导致页面被撑到 19in 且顶部大片空白）。
         double gw = GetDim(shape, "Width", inh, 1);
         double gh = GetDim(shape, "Height", inh, 1);
+        var built = new List<PathDrawable>();
         foreach (var sec in geomSections)
         {
             string secName = (string?)sec.Attribute("N") ?? "Geometry";
@@ -2415,6 +2570,27 @@ public static class VsdxParser
                         ToScreen(curX, curY, out var rlx, out var rly);
                         path.Commands.Add(new _Line(rlx, rly));
                         break;
+                    case "CubBezTo":
+                    case "RelCubBezTo":
+                    {
+                        // 三次贝塞尔：X/Y 终点、A/B 第一控制点、C/D 第二控制点。
+                        // RelCubBezTo 全部是相对形状宽高的归一化比例（0..1），乘 gw/gh 还原。
+                        // 控制点不在曲线上，用 ProjectScreen 不计入包围盒。
+                        bool rel = t == "RelCubBezTo";
+                        double sx = rel ? gw : 1, sy = rel ? gh : 1;
+                        double ex = RowDim(row, "X", shape, 0, mrow, inh) * sx;
+                        double ey = RowDim(row, "Y", shape, 0, mrow, inh) * sy;
+                        double c1x = RowDim(row, "A", shape, 0, mrow, inh) * sx;
+                        double c1y = RowDim(row, "B", shape, 0, mrow, inh) * sy;
+                        double c2x = RowDim(row, "C", shape, 0, mrow, inh) * sx;
+                        double c2y = RowDim(row, "D", shape, 0, mrow, inh) * sy;
+                        ProjectScreen(c1x, c1y, out var pc1x, out var pc1y);
+                        ProjectScreen(c2x, c2y, out var pc2x, out var pc2y);
+                        ToScreen(ex, ey, out var pex, out var pey);
+                        path.Commands.Add(new _Cubic(pc1x, pc1y, pc2x, pc2y, pex, pey));
+                        curX = ex; curY = ey;
+                        break;
+                    }
                     case "ArcTo":
                     {
                         double ex = RowDim(row, "X", shape, 0, mrow, inh);
@@ -2615,9 +2791,51 @@ public static class VsdxParser
                 path.FillPatternIndex = 1;
                 path.FillBkgnd = null;
             }
-            page.Drawables.Add(path);
+            built.Add(path);
+        }
+
+        // 同一形状的多个 Geometry 段若样式完全一致、且其中含 Ellipse 段，则是一个
+        // 复合轮廓（地球网格面板 + 圆盘、设备面板开孔等）。Visio 按 even-odd 把
+        // 重叠部分镂空；逐段绘制会让最后画的圆盘整块盖住面板。
+        bool hasEllipseSection = geomSections.Any(sec =>
+            sec.Elements().Any(e => e.Name.LocalName == "Row" && (string?)e.Attribute("T") == "Ellipse"));
+        if (built.Count > 1 && hasEllipseSection && built.All(p => SameGeometryStyle(p, built[0])))
+        {
+            var merged = built[0];
+            for (int i = 1; i < built.Count; i++)
+            {
+                var part = built[i];
+                foreach (var c in part.Commands) merged.Commands.Add(c);
+                if (part.HasBounds)
+                {
+                    merged.Include(part.MinX, part.MinY);
+                    merged.Include(part.MaxX, part.MaxY);
+                }
+            }
+            merged.EvenOddFill = true;
+            if (Trace)
+                Console.Error.WriteLine($"  [evenodd] ID={shape.Attribute("ID")?.Value} merged={built.Count} fill={merged.Fill ?? "-"}");
+            page.Drawables.Add(merged);
+        }
+        else
+        {
+            foreach (var p in built) page.Drawables.Add(p);
         }
     }
+
+    /// <summary>两个 Geometry 段是否使用完全相同的填充/描边样式（可安全合并为复合路径）。</summary>
+    private static bool SameGeometryStyle(PathDrawable a, PathDrawable b)
+        => a.Fill == b.Fill &&
+           a.FillPatternIndex == b.FillPatternIndex &&
+           a.FillBkgnd == b.FillBkgnd &&
+           a.GradientAngle == b.GradientAngle &&
+           ReferenceEquals(a.GradientStops, b.GradientStops) &&
+           a.Stroke == b.Stroke &&
+           Math.Abs(a.StrokeWidth - b.StrokeWidth) < 1e-9 &&
+           a.NoFill == b.NoFill &&
+           a.NoLine == b.NoLine &&
+           Math.Abs(a.FillOpacity - b.FillOpacity) < 1e-6 &&
+           Math.Abs(a.StrokeOpacity - b.StrokeOpacity) < 1e-6;
 
     /// <summary>
     /// 判断低层路径是否构成闭合区域：显式 Close，或最后一个绘制命令的终点回到首个 MoveTo 起点。
@@ -2796,9 +3014,9 @@ public static class VsdxParser
         }
 
         string? text = textOverride;
+        var textEl = shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Text");
         if (text == null)
         {
-            var textEl = shape.Elements().FirstOrDefault(e => e.Name.LocalName == "Text");
             if (textEl == null) return;
             // 文字可能是 <fld IX='n'> 字段（房间号/面积等），值来自 Field 段。
             // 实例子形状的 Field 段会覆盖母版（把面积等字段置空），所以优先用 fieldSource。
@@ -2862,7 +3080,8 @@ public static class VsdxParser
             RotationDeg = rotDeg,
         };
         var lineCount = text.Replace("\r", "").Split('\n').Length;
-        td.LineStyles = ReadLineStyles(shape, lineCount, style, (string?)shape.Attribute("TextStyle"));
+        td.LineStyles = ReadLineStyles(shape, lineCount, style,
+            (string?)shape.Attribute("TextStyle"), text, textEl);
         // 文本框宽度：用于换行，避免长标签横穿相邻图形。
         // TxtWidth 是本地坐标；ownM 可能带母版实例缩放（db_schema 表格 sx≈3.7），
         // 必须乘上横向缩放才是页面英寸。旧版直接用本地值，0.5in 的母版文本框
@@ -2932,7 +3151,9 @@ public static class VsdxParser
                                     $"th={th:0.###} tw={tw:0.###} " +
                                     $"box={(td.BoxLeft.HasValue ? $"({td.BoxLeft:0.##},{td.BoxTop:0.##},{td.BoxWidth:0.##},{td.BoxHeight:0.##})" : "-")} " +
                                     $"org=({ownM.Apply(0, 0).X:0.##},{ownM.Apply(0, 0).Y:0.##}) " +
-                                    $"tabs={td.TabStops?.Count ?? 0} '{text.Replace("\n", " ")}'");
+                                    $"tabs={td.TabStops?.Count ?? 0} " +
+                                    $"ls={(td.LineStyles == null ? "-" : string.Join("/", td.LineStyles.Select(s => s.FontSize.ToString("0.####", CultureInfo.InvariantCulture))))} " +
+                                    $"'{text.Replace("\n", " ")}'");
         // 文字实际占位：按字数估算宽高，让页面包围盒把文字也算进去（否则贴边文字被裁掉）
         double estW = 0, estH = 0;
         EstimateTextSize(text, td.FontSize, td.MaxWidth, out estW, out estH);
@@ -3008,7 +3229,9 @@ public static class VsdxParser
         return def;
     }
 
-    /// <summary>读取单元格的数值缓存（F='Inh' 视为"没有"，交给上级继承）。</summary>
+    /// <summary>读取单元格的数值缓存。
+    /// F='Inh' 时 V 是 Visio 在当前形状上下文求值的结果（如实例子形状 TxtPinY=-TxtHeight/2），
+    /// 比母版缓存更准确——仅当 V=0（Visio 对未求值单元格的占位）才回退母版（同 GetDimPreferCache）。</summary>
     private static bool TryCellNumber(XElement? el, string name, out double v)
     {
         v = 0;
@@ -3016,18 +3239,23 @@ public static class VsdxParser
             x.Name.LocalName == "Cell" && (string?)x.Attribute("N") == name);
         if (c == null) return false;
         var f = (string?)c.Attribute("F");
-        if (f == "Inh" || f == "INH") return false;
+        bool inherited = f == "Inh" || f == "INH";
         // 公式优先、缓存值兜底：V 只是 Visio 上次求值的缓存，条件变化后会过期
         //（aspose 脑图母版的 TxtPinY=IF(NOT(Geometry4.NoShow),Height*1.05,Height*0.5)，
         // 缓存的是装饰可见时的 0.525，而实例已隐藏装饰、实际应为 Height*0.5=0.25）。
-        if (f != null && f.Trim().Length > 0 &&
+        if (!inherited && f != null && f.Trim().Length > 0 &&
             !f.Trim().Equals("No Formula", StringComparison.OrdinalIgnoreCase) && el != null)
         {
             var ev = EvalFormula(f, el, null);
             if (ev.HasValue) { v = ev.Value; return true; }
         }
         var s = (string?)c.Attribute("V");
-        if (s != null && double.TryParse(s, NF, CultureInfo.InvariantCulture, out v)) return true;
+        if (s != null && double.TryParse(s, NF, CultureInfo.InvariantCulture, out v))
+        {
+            // F='Inh' 且 V=0 是 Visio 的"未求值"占位（隐藏实例的图片宽高等），不当真值用
+            if (inherited && Math.Abs(v) < 1e-9) return false;
+            return true;
+        }
         return false;
     }
 
@@ -3227,6 +3455,20 @@ public static class VsdxParser
                     case "RelLineTo":
                         curX = RowDim(row, "X", shape, 0) * gw; curY = RowDim(row, "Y", shape, 0) * gh;
                         (x, y) = (curX, curY); break;
+                    case "CubBezTo":
+                    case "RelCubBezTo":
+                    {
+                        bool rel = t == "RelCubBezTo";
+                        double sx = rel ? gw : 1, sy = rel ? gh : 1;
+                        curX = RowDim(row, "X", shape, 0) * sx; curY = RowDim(row, "Y", shape, 0) * sy;
+                        // 控制点也要进包围盒：贝塞尔曲线整体在控制点凸包内，
+                        // 只取端点会让 LED 点（4 段 RelCubBezTo 组成的圆）测量成一个点。
+                        double c1x = RowDim(row, "A", shape, 0) * sx, c1y = RowDim(row, "B", shape, 0) * sy;
+                        double c2x = RowDim(row, "C", shape, 0) * sx, c2y = RowDim(row, "D", shape, 0) * sy;
+                        var q1 = M.Apply(c1x, c1y); acc.Include(q1.X, q1.Y);
+                        var q2 = M.Apply(c2x, c2y); acc.Include(q2.X, q2.Y);
+                        (x, y) = (curX, curY); break;
+                    }
                     case "ArcTo":
                     case "EllipticalArcTo":
                         x = RowDim(row, "X", shape, 0); y = RowDim(row, "Y", shape, 0);
@@ -3804,10 +4046,15 @@ public static class VsdxParser
     /// <summary>
     /// 读取每个段落对应的 Character run 样式。network_topology 的设备标签
     /// 第一行 18pt 粗体、后续 12pt/10pt 常规；旧实现只套第 0 行，整段都变大变粗。
-    /// 只有行数与文本行数一致时才启用，避免 cp run 与段落不对应的文件误用。
+    ///
+    /// Character 段的 IX 是 &lt;cp&gt; 标记给出的「文字运行」序号，不是行号：一个运行
+    /// 可以跨多行（没有 cp 的段落沿用上一个运行）。例如 PC-04 的 DHCP 前面没有 cp，
+    /// 它沿用 IX=2 的 12pt；若按行号找就会落到不存在的第 3 行而退回 18pt 粗体。
+    /// 这里先用 cp 的字符偏移把每行映射到运行 IX；文本与 cp 对不上时才退回行号。
     /// </summary>
     private static List<TextLineStyle>? ReadLineStyles(
-        XElement shape, int lineCount, Style fallback, string? textStyle)
+        XElement shape, int lineCount, Style fallback, string? textStyle,
+        string? resolvedText = null, XElement? textEl = null)
     {
         if (lineCount < 2) return null;
         var sec = shape.Elements().FirstOrDefault(e =>
@@ -3818,6 +4065,43 @@ public static class VsdxParser
             .Where(e => e.Name.LocalName == "Row")
             .ToDictionary(e => (string?)e.Attribute("IX") ?? "0", e => e);
         if (rows.Count < 2) return null;
+
+        // 把每行映射到 Character run 的 IX。
+        var lineIxs = new string?[lineCount];
+        bool useCp = false;
+        if (textEl != null && resolvedText != null)
+        {
+            var cpOffsets = new List<(int Off, string Ix)>();
+            string raw = "";
+            foreach (var node in textEl.DescendantNodesAndSelf())
+            {
+                if (node is XElement e && e.Name.LocalName == "cp")
+                    cpOffsets.Add((raw.Length, (string?)e.Attribute("IX") ?? "0"));
+                else if (node is XText xt) raw += xt.Value;
+            }
+            raw = raw.Replace("\r", "");
+            string target = resolvedText.Replace("\r", "");
+            int lead = raw.Length - raw.TrimStart().Length;
+            // 字段/覆盖文本与原始片段对不上时不要用字符偏移，退回行号映射。
+            useCp = cpOffsets.Count > 0 && raw.Trim() == target;
+            if (useCp)
+            {
+                var parts = target.Split('\n');
+                int pos = 0;
+                for (int i = 0; i < lineCount; i++)
+                {
+                    string? best = null;
+                    foreach (var cp in cpOffsets)
+                    {
+                        if (cp.Off - lead > pos) break;
+                        best = cp.Ix;
+                    }
+                    lineIxs[i] = best;
+                    if (i + 1 < lineCount) pos += parts[i].Length + 1;
+                }
+            }
+        }
+
         var result = new List<TextLineStyle>();
         for (int i = 0; i < lineCount; i++)
         {
@@ -3829,7 +4113,8 @@ public static class VsdxParser
                 Bold = fallback.Bold,
                 Italic = fallback.Italic,
             };
-            if (rows.TryGetValue(i.ToString(CultureInfo.InvariantCulture), out var row))
+            string ix = useCp ? lineIxs[i] ?? "0" : i.ToString(CultureInfo.InvariantCulture);
+            if (rows.TryGetValue(ix, out var row))
             {
                 var sz = CellRaw(row, "Size");
                 if (sz != null && double.TryParse(sz, NF, CultureInfo.InvariantCulture, out var z))
@@ -3851,6 +4136,16 @@ public static class VsdxParser
                     style.Bold = (bits & 1) != 0;
                     style.Italic = (bits & 2) != 0;
                 }
+            }
+            else if (i > 0)
+            {
+                // 没有对应 run 的段落沿用上一行样式（Visio 的运行持续到下一个 cp）。
+                var prev = result[i - 1];
+                style.FontSize = prev.FontSize;
+                style.Color = prev.Color;
+                style.FontFamily = prev.FontFamily;
+                style.Bold = prev.Bold;
+                style.Italic = prev.Italic;
             }
             result.Add(style);
         }

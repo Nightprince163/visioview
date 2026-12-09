@@ -4,6 +4,7 @@ using System.Windows.Documents;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Interop;
 using VisioView.Core.Model;
 
 namespace VisioView;
@@ -72,6 +73,7 @@ public static class WpfRenderer
 
         // 主路径（move/line/arc/close）
         var pg = new PathGeometry();
+        if (p.EvenOddFill) pg.FillRule = FillRule.EvenOdd;
         PathFigure? fig = null;
         var ellipses = new List<_Ellipse>();
         foreach (var c in p.Commands)
@@ -103,7 +105,8 @@ public static class WpfRenderer
                     if (fig != null) fig.IsClosed = true;
                     break;
                 case _Ellipse e:
-                    ellipses.Add(e);
+                    if (p.EvenOddFill) AddEllipseFigure(pg, e);
+                    else ellipses.Add(e);
                     break;
             }
         }
@@ -139,6 +142,30 @@ public static class WpfRenderer
             };
             canvas.Children.Add(ep);
         }
+    }
+
+    /// <summary>把椭圆作为闭合子路径并入复合 PathGeometry（even-odd 填充需要同一几何体）。</summary>
+    private static void AddEllipseFigure(PathGeometry pg, _Ellipse e)
+    {
+        const double k = 0.5522847498307936; // 四分之一圆的三次贝塞尔控制柄
+        var f = new PathFigure
+        {
+            StartPoint = new Point(e.X - e.Rx, e.Y),
+            IsClosed = true,
+        };
+        f.Segments.Add(new BezierSegment(
+            new Point(e.X - e.Rx, e.Y - e.Ry * k), new Point(e.X - e.Rx * k, e.Y - e.Ry),
+            new Point(e.X, e.Y - e.Ry), true));
+        f.Segments.Add(new BezierSegment(
+            new Point(e.X + e.Rx * k, e.Y - e.Ry), new Point(e.X + e.Rx, e.Y - e.Ry * k),
+            new Point(e.X + e.Rx, e.Y), true));
+        f.Segments.Add(new BezierSegment(
+            new Point(e.X + e.Rx, e.Y + e.Ry * k), new Point(e.X + e.Rx * k, e.Y + e.Ry),
+            new Point(e.X, e.Y + e.Ry), true));
+        f.Segments.Add(new BezierSegment(
+            new Point(e.X - e.Rx * k, e.Y + e.Ry), new Point(e.X - e.Rx, e.Y + e.Ry * k),
+            new Point(e.X - e.Rx, e.Y), true));
+        pg.Figures.Add(f);
     }
 
     private static TextBlock MakeTextBlock(TextDrawable t, string text) => new()
@@ -286,19 +313,33 @@ public static class WpfRenderer
         if (im.Data.Length == 0 || im.W <= 0 || im.H <= 0) return;
         try
         {
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;   // 一次性读入，避免流关闭后失效
-            bmp.StreamSource = new MemoryStream(im.Data);
-            bmp.EndInit();
-            bmp.Freeze();
+            BitmapSource bmp;
+            if (im.Mime == "image/x-emf")
+            {
+                // WPF 的 BitmapImage 不支持 EMF/WMF（图例 Symbol 列就是 EMF）。用 GDI+
+                // 的 Metafile 按目标尺寸的 4 倍栅格化，再转成 WPF 位图；高分辨率保证
+                // 放大导出 PNG 时线条仍清晰。
+                bmp = DecodeMetafile(im.Data, im.W, im.H);
+            }
+            else
+            {
+                var bi = new BitmapImage();
+                bi.BeginInit();
+                bi.CacheOption = BitmapCacheOption.OnLoad;   // 一次性读入，避免流关闭后失效
+                bi.StreamSource = new MemoryStream(im.Data);
+                bi.EndInit();
+                bi.Freeze();
+                bmp = bi;
+            }
 
             var img = new System.Windows.Controls.Image
             {
                 Source = bmp,
                 Width = im.W,
                 Height = im.H,
-                Stretch = Stretch.Fill,
+                // EMF 图标有自身宽高比（如摄像头 0.134x0.2 的单元格里是细长图），
+                // Fill 会把它拉扁/拉胖；Uniform 保持比例并在单元格内居中。
+                Stretch = Stretch.Uniform,
             };
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
             Canvas.SetLeft(img, im.X);
@@ -307,6 +348,45 @@ public static class WpfRenderer
         }
         catch { /* 图片格式不可解码时静默跳过，不影响其它图形 */ }
     }
+
+    /// <summary>把 EMF/WMF 矢量元文件栅格化为 WPF 位图。按逻辑英寸 4 倍采样以保留细节。</summary>
+    private static BitmapSource DecodeMetafile(byte[] data, double widthInches, double heightInches)
+    {
+        const double dpi = 96.0 * 4;
+        int px = Math.Max(1, (int)Math.Ceiling(widthInches * dpi));
+        int py = Math.Max(1, (int)Math.Ceiling(heightInches * dpi));
+        using var stream = new MemoryStream(data);
+        using var mf = new System.Drawing.Imaging.Metafile(stream);
+        var bmp = new System.Drawing.Bitmap(px, py,
+            System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try
+        {
+            using var g = System.Drawing.Graphics.FromImage(bmp);
+            g.Clear(System.Drawing.Color.Transparent);
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.DrawImage(mf, new System.Drawing.Rectangle(0, 0, px, py));
+            g.Flush();
+            var hbmp = bmp.GetHbitmap(System.Drawing.Color.Transparent);
+            try
+            {
+                return System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
+                    hbmp, IntPtr.Zero, Int32Rect.Empty,
+                    BitmapSizeOptions.FromWidthAndHeight(px, py));
+            }
+            finally
+            {
+                // GDI 位图句柄必须由 GDI32.DeleteObject 释放
+                DeleteObject(hbmp);
+            }
+        }
+        finally
+        {
+            bmp.Dispose();
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr hObject);
 
     /// <summary>
     /// 生成路径的填充画刷：渐变 &gt; 图案（FillPattern 2-24）&gt; 纯色。

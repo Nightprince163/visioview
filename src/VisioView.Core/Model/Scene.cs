@@ -66,6 +66,11 @@ public class PathDrawable : Drawable
     public double FillOpacity { get; set; } = 1;
     /// <summary>描边不透明度 0..1（1=完全不透明）。来自 Visio 的 LineColorTrans。</summary>
     public double StrokeOpacity { get; set; } = 1;
+    /// <summary>
+    /// 用 even-odd 规则填充所有子路径。同一形状含多个 Geometry 段（如地球网格面板 + 圆盘）
+    /// 时，Visio 把重叠区域视为镂空；分段绘制会让后画的圆盘盖住面板。
+    /// </summary>
+    public bool EvenOddFill { get; set; }
 }
 
 public sealed class TextLineStyle

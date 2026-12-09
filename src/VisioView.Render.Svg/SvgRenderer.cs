@@ -214,7 +214,8 @@ public static class SvgRenderer
         string sw = p.StrokeWidth.ToString("0.####", CultureInfo.InvariantCulture);
         string fo = p.FillOpacity >= 0.999 ? "" : $" fill-opacity=\"{p.FillOpacity:0.###}\"";
         string so = p.StrokeOpacity >= 0.999 ? "" : $" stroke-opacity=\"{p.StrokeOpacity:0.###}\"";
-        return $"  <path d=\"{d.ToString().Trim()}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{fo}{so}/>";
+        string fr = p.EvenOddFill ? " fill-rule=\"evenodd\"" : "";
+        return $"  <path d=\"{d.ToString().Trim()}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{fr}{fo}{so}/>";
     }
 
     private static string RenderImage(ImageDrawable im)
