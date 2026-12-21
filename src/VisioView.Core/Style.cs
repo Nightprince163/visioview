@@ -23,6 +23,8 @@ public class Style
     public IReadOnlyList<GradientStopDef>? GradientStops { get; set; }
     /// <summary>渐变方向角（弧度，Visio 内部坐标）。</summary>
     public double GradientAngle { get; set; }
+    /// <summary>渐变类型：0=线性，1..7=径向（Visio FillGradientDir）。</summary>
+    public int GradientDir { get; set; }
     public int? LinePattern { get; set; }
     public double? LineWeight { get; set; }
     /// <summary>起点箭头类型（Visio 索引：0=无、1=简单箭头、4/5/13=实心三角）。</summary>
@@ -55,6 +57,7 @@ public class Style
             FillBkgnd = FillBkgnd,
             GradientStops = GradientStops,
             GradientAngle = GradientAngle,
+            GradientDir = GradientDir,
             LinePattern = LinePattern,
             LineWeight = LineWeight,
             BeginArrow = BeginArrow,
@@ -81,6 +84,7 @@ public class Style
         FillBkgnd = FillBkgnd,
         GradientStops = GradientStops,
         GradientAngle = GradientAngle,
+        GradientDir = GradientDir,
         LinePattern = LinePattern,
         LineWeight = LineWeight,
         BeginArrow = BeginArrow,
@@ -98,6 +102,31 @@ public class Style
     /// <summary>复制本样式，但填充/线条颜色改用 source 的值（实例缓存颜色覆盖母版固定色）。</summary>
     public Style WithColorFrom(Style source) => WithColors(source.FillForegnd, source.LineColor);
 
+    /// <summary>复制本样式，替换渐变色标与方向（实例/主题解析出的渐变覆盖母版）。</summary>
+    public Style WithGradient(IReadOnlyList<GradientStopDef>? stops, double angle, int dir) => new()
+    {
+        FillForegnd = FillForegnd,
+        FillBkgnd = FillBkgnd,
+        LineColor = LineColor,
+        TextColor = TextColor,
+        FillPattern = FillPattern,
+        GradientStops = stops,
+        GradientAngle = angle,
+        GradientDir = dir,
+        LinePattern = LinePattern,
+        LineWeight = LineWeight,
+        BeginArrow = BeginArrow,
+        EndArrow = EndArrow,
+        BeginArrowSize = BeginArrowSize,
+        EndArrowSize = EndArrowSize,
+        FillTrans = FillTrans,
+        LineTrans = LineTrans,
+        CharSize = CharSize,
+        Bold = Bold,
+        Italic = Italic,
+        FontFamily = FontFamily,
+    };
+
     /// <summary>复制本样式，只替换线宽（实例子形状缓存的线宽覆盖母版旧值）。</summary>
     public Style WithLineWeight(double? weight) => new()
     {
@@ -108,6 +137,7 @@ public class Style
         FillPattern = FillPattern,
         GradientStops = GradientStops,
         GradientAngle = GradientAngle,
+        GradientDir = GradientDir,
         LinePattern = LinePattern,
         LineWeight = weight ?? LineWeight,
         BeginArrow = BeginArrow,
@@ -135,6 +165,7 @@ public class Style
             FillPattern = FillPattern ?? other.FillPattern,
             GradientStops = GradientStops ?? other.GradientStops,
             GradientAngle = GradientStops != null ? GradientAngle : other.GradientAngle,
+            GradientDir = GradientStops != null ? GradientDir : other.GradientDir,
             LinePattern = LinePattern ?? other.LinePattern,
             LineWeight = LineWeight ?? other.LineWeight,
             BeginArrow = BeginArrow ?? other.BeginArrow,

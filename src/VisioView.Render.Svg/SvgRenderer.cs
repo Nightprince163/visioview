@@ -59,20 +59,41 @@ public static class SvgRenderer
     /// <summary>生成 SVG linearGradient 定义。渐变方向与 WpfRenderer 一致。</summary>
     private static string GradientDef(PathDrawable p, int index)
     {
+        var sb = new StringBuilder();
+        string Stops()
+        {
+            var s2 = new StringBuilder();
+            foreach (var s in p.GradientStops!)
+            {
+                double a = Math.Clamp(s.Opacity, 0, 1) * (p.FillOpacity < 0.999 ? Math.Clamp(p.FillOpacity, 0, 1) : 1);
+                string op = a >= 0.999 ? "" : $" stop-opacity=\"{a:0.###}\"";
+                s2.Append($"<stop offset=\"{Math.Clamp(s.Position, 0, 1):0.#####}\" stop-color=\"{s.Color}\"{op}/>");
+            }
+            return s2.ToString();
+        }
+        // 径向渐变（Visio FillGradientDir 1..7）：源头映射与 WpfRenderer.MakeFillBrush 一致。
+        if (p.GradientDir is >= 1 and <= 7)
+        {
+            var (cx, cy) = p.GradientDir switch
+            {
+                1 => (1.0, 1.0), 2 => (0.0, 1.0), 3 => (0.5, 0.5), 4 => (0.5, 0.0),
+                5 => (0.5, 1.0), 6 => (1.0, 0.0), _ => (0.0, 0.0),
+            };
+            sb.Append($"    <radialGradient id=\"grad{index}\" gradientUnits=\"objectBoundingBox\" " +
+                      $"cx=\"{cx:0.###}\" cy=\"{cy:0.###}\" r=\"1.1\" fx=\"{cx:0.###}\" fy=\"{cy:0.###}\">");
+            sb.Append(Stops());
+            sb.Append("</radialGradient>");
+            return sb.ToString();
+        }
         double ang = p.GradientAngle;
         double dx = Math.Cos(ang), dy = Math.Sin(ang);
         double ax = Math.Abs(dx), ay = Math.Abs(dy);
         double scale = ax > 1e-9 ? 1.0 / (2 * ax) : 1.0 / (2 * ay);
         double x1 = 0.5 - dx * scale, y1 = 0.5 + dy * scale;
         double x2 = 0.5 + dx * scale, y2 = 0.5 - dy * scale;
-        var sb = new StringBuilder();
         sb.Append($"    <linearGradient id=\"grad{index}\" gradientUnits=\"objectBoundingBox\" " +
                   $"x1=\"{x1:0.#####}\" y1=\"{y1:0.#####}\" x2=\"{x2:0.#####}\" y2=\"{y2:0.#####}\">");
-        foreach (var s in p.GradientStops!)
-        {
-            string op = p.FillOpacity >= 0.999 ? "" : $" stop-opacity=\"{p.FillOpacity:0.###}\"";
-            sb.Append($"<stop offset=\"{Math.Clamp(s.Position, 0, 1):0.#####}\" stop-color=\"{s.Color}\"{op}/>");
-        }
+        sb.Append(Stops());
         sb.Append("</linearGradient>");
         return sb.ToString();
     }

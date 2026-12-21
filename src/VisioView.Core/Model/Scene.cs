@@ -5,6 +5,8 @@ public sealed class GradientStopDef
 {
     public double Position { get; set; }
     public string Color { get; set; } = "#FFFFFF";
+    /// <summary>色标不透明度 0..1（Visio GradientStopColorTrans：0=不透明）。</summary>
+    public double Opacity { get; set; } = 1;
     public GradientStopDef(double position, string color) { Position = position; Color = color; }
     public GradientStopDef() { }
 }
@@ -57,6 +59,8 @@ public class PathDrawable : Drawable
     public IReadOnlyList<GradientStopDef>? GradientStops { get; set; }
     /// <summary>渐变方向角（弧度，屏幕坐标 Y 向下）；ms_diagrams 池为 π/2 即上下渐变。</summary>
     public double GradientAngle { get; set; }
+    /// <summary>渐变类型：0=线性（按 GradientAngle），1..7=径向（Visio FillGradientDir，源头位置见渲染器）。</summary>
+    public int GradientDir { get; set; }
     /// <summary>描边颜色 #RRGGBB，为 null 表示无描边。</summary>
     public string? Stroke { get; set; }
     public double StrokeWidth { get; set; } = 1;

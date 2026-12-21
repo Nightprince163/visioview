@@ -39,6 +39,37 @@ public static class VsdxParser
     /// <summary>QT>=2 的母版 ID 集合（待页面引用后再启用主题样式标记）。</summary>
     private static readonly HashSet<int> _qtMasterIds = new();
 
+    // ---- Visio 2013+ 主题样式（QuickStyle）数据，来自 theme1.xml 的 vt:* 扩展 ----
+    // 结构：页面/形状写 QuickStyleFillColor=100+k 指向 vt:variationClrSchemeLst 当前变体
+    // 的第 k+1 个颜色；QuickStyleFillMatrix=1..N 直接指 fillStyleLst 第 N 项，
+    // =100+j 指当前 variationStyleScheme 的第 j 个 varStyle 的 fillIdx。
+    private static string ThemeDk1 = "#000000";
+    private static string ThemeLt1 = "#FEFFFF";
+    private static string ThemeLt2 = "#E7E6E6";
+    private static string ThemeDk2 = "#44546A";
+    /// <summary>fillStyleLst：填充样式（纯色 phClr + 修饰 / gradFill 多色标 + 旋转角）。</summary>
+    private sealed class ThemeFillStyle
+    {
+        public bool IsGradient;
+        public string ColorRef = "phClr";
+        public List<(string Kind, double Val)> Mods = new();
+        public List<(double Pos, string Ref, List<(string Kind, double Val)> Mods)> Stops = new();
+        /// <summary>a:lin ang（度，SVG rotate 语义：顺时针、Y 向下）。</summary>
+        public double AngleDeg;
+    }
+    /// <summary>variationClrSchemeLst：每个变体 7 个颜色（varColor1..7）。</summary>
+    private static readonly List<string[]> ThemeClrVariants = new();
+    /// <summary>variationStyleSchemeLst：每个变体 4 个 varStyle 的 [fillIdx,lineIdx,effectIdx,fontIdx]。</summary>
+    private static readonly List<int[][]> ThemeStyleVariants = new();
+    private static readonly List<ThemeFillStyle> ThemeFillStyles = new();
+    /// <summary>fontStylesGroup/fontStyles：文字基色（phClr/lt1…）+ 修饰。</summary>
+    private static readonly List<(string Ref, List<(string Kind, double Val)> Mods)> ThemeFontStyles = new();
+    /// <summary>theme 是否带 Visio 主题变体（老式 Office 主题没有，不能启用新逻辑）。</summary>
+    private static bool _hasThemeVariants;
+    /// <summary>当前页的 VariationColorIndex / VariationStyleIndex（0 基；-1=未设置）。</summary>
+    private static int _pageVarColorIdx = -1;
+    private static int _pageVarStyleIdx = -1;
+
     // 图片（Foreign 形状）解析所需的上下文：当前包 + 当前页面的关系表
     private static VsdxPackage? _pkg;
     private static IReadOnlyDictionary<string, string>? _pageRels;
@@ -156,6 +187,9 @@ public static class VsdxParser
             var sheet = p.Elements().FirstOrDefault(e => e.Name.LocalName == "PageSheet");
             double defW = sheet != null ? GetInchValue(sheet, "PageWidth", 11) : 11;
             double defH = sheet != null ? GetInchValue(sheet, "PageHeight", 8.5) : 8.5;
+            // 主题变体索引（0 基；65534/缺失=未设置）：QuickStyle 取哪套配色/样式变体。
+            _pageVarColorIdx = ReadVarIdx(sheet, "VariationColorIndex");
+            _pageVarStyleIdx = ReadVarIdx(sheet, "VariationStyleIndex");
             // 页面的图片关系（Foreign 形状 → visio/media/*）
             _pageRels = pkg.HasPart("visio/pages/_rels/" + Path.GetFileName(full) + ".rels")
                 ? ParseRels(pkg.GetXml("visio/pages/_rels/" + Path.GetFileName(full) + ".rels"))
@@ -247,21 +281,25 @@ public static class VsdxParser
     private static void TryLoadTheme(VsdxPackage pkg)    {
         try
         {
+            ThemeFillStyles.Clear(); ThemeClrVariants.Clear();
+            ThemeStyleVariants.Clear(); ThemeFontStyles.Clear();
+            _hasThemeVariants = false;
+            for (int i = 0; i < ThemeAccents.Length; i++) ThemeAccents[i] = null!;
+            ThemeAccent1 = null;
             if (!pkg.HasPart("visio/theme/theme1.xml")) return;
             var doc = pkg.GetXml("visio/theme/theme1.xml");
-            string? dk1 = null, lt2 = null, dk2 = null, accent1 = null;
-            for (int i = 0; i < ThemeAccents.Length; i++) ThemeAccents[i] = null!;
+            string? dk1 = null, lt1 = null, lt2 = null, dk2 = null, accent1 = null;
             foreach (var el in doc.Descendants())
             {
                 var nm = el.Name.LocalName;
-                if (nm != "dk1" && nm != "dk2" && nm != "lt2" &&
+                if (nm != "dk1" && nm != "dk2" && nm != "lt1" && nm != "lt2" &&
                     !(nm.StartsWith("accent", StringComparison.Ordinal) &&
                       nm.Length == 7 && char.IsDigit(nm[6]))) continue;
                 var val = el.Descendants().Select(x => (string?)x.Attribute("val") ?? (string?)x.Attribute("lastClr")).FirstOrDefault(v => !string.IsNullOrEmpty(v));
                 if (val == null) continue;
                 var hex = "#" + val!.TrimStart('#');
                 if (nm == "dk1") dk1 = hex; else if (nm == "dk2") dk2 = hex;
-                else if (nm == "lt2") lt2 = hex;
+                else if (nm == "lt2") lt2 = hex; else if (nm == "lt1") lt1 = hex;
                 else if (nm.StartsWith("accent", StringComparison.Ordinal) &&
                          int.TryParse(nm.Substring(6), out var ai) && ai >= 1 && ai <= 6)
                 {
@@ -269,12 +307,215 @@ public static class VsdxParser
                     if (ai == 1) accent1 = hex;
                 }
             }
-            if (lt2 != null) ThemeFill = lt2;
+            if (dk1 != null) ThemeDk1 = dk1;
+            if (lt1 != null) ThemeLt1 = lt1;
+            if (dk2 != null) { ThemeDk2 = dk2; ThemeLine = dk2; }
+            if (lt2 != null) { ThemeLt2 = lt2; ThemeFill = lt2; }
             else if (lt2 == null && dk1 != null) ThemeFill = "#E7E6E6";
-            if (dk2 != null) ThemeLine = dk2;
             if (accent1 != null) ThemeAccent1 = accent1;
+
+            // ---- Visio 主题变体（vt:variationClrSchemeLst / variationStyleSchemeLst / fillStyleLst）----
+            foreach (var lst in doc.Descendants().Where(e => e.Name.LocalName == "variationClrSchemeLst"))
+                foreach (var sch in lst.Elements().Where(e => e.Name.LocalName == "variationClrScheme"))
+                {
+                    var cols = new string[7];
+                    foreach (var vc in sch.Elements())
+                    {
+                        var vn = vc.Name.LocalName;
+                        if (!vn.StartsWith("varColor", StringComparison.Ordinal)) continue;
+                        if (!int.TryParse(vn.Substring(8), NumberStyles.Integer, CultureInfo.InvariantCulture, out var ci) ||
+                            ci < 1 || ci > 7) continue;
+                        var hv = vc.Descendants().Select(x => (string?)x.Attribute("val")).FirstOrDefault(v => !string.IsNullOrEmpty(v));
+                        if (hv != null) cols[ci - 1] = "#" + hv.TrimStart('#');
+                    }
+                    ThemeClrVariants.Add(cols);
+                }
+            foreach (var lst in doc.Descendants().Where(e => e.Name.LocalName == "variationStyleSchemeLst"))
+                foreach (var sch in lst.Elements().Where(e => e.Name.LocalName == "variationStyleScheme"))
+                {
+                    var arr = new List<int[]>();
+                    foreach (var vs in sch.Elements().Where(e => e.Name.LocalName == "varStyle"))
+                    {
+                        arr.Add(new[]
+                        {
+                            IntAttr(vs, "fillIdx"), IntAttr(vs, "lineIdx"),
+                            IntAttr(vs, "effectIdx"), IntAttr(vs, "fontIdx"),
+                        });
+                    }
+                    if (arr.Count > 0) ThemeStyleVariants.Add(arr.ToArray());
+                }
+            var fl = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "fillStyleLst");
+            if (fl != null)
+            {
+                foreach (var item in fl.Elements())
+                {
+                    var tfs = new ThemeFillStyle();
+                    if (item.Name.LocalName == "solidFill")
+                    {
+                        var c = ParseDmlColor(item.Elements().FirstOrDefault());
+                        if (c != null) { tfs.ColorRef = c.Value.Ref; tfs.Mods = c.Value.Mods; }
+                    }
+                    else if (item.Name.LocalName == "gradFill")
+                    {
+                        tfs.IsGradient = true;
+                        var gsLst = item.Elements().FirstOrDefault(e => e.Name.LocalName == "gsLst");
+                        if (gsLst != null)
+                            foreach (var gs in gsLst.Elements().Where(e => e.Name.LocalName == "gs"))
+                            {
+                                double pos = 0;
+                                var posRaw = (string?)gs.Attribute("pos");
+                                if (posRaw != null && double.TryParse(posRaw, NF, CultureInfo.InvariantCulture, out var pv))
+                                    pos = pv / 100000.0;
+                                var c = ParseDmlColor(gs.Elements().FirstOrDefault());
+                                if (c == null) continue;
+                                tfs.Stops.Add((pos, c.Value.Ref, c.Value.Mods));
+                            }
+                        var lin = item.Elements().FirstOrDefault(e => e.Name.LocalName == "lin");
+                        if (lin != null && double.TryParse((string?)lin.Attribute("ang"), NF, CultureInfo.InvariantCulture, out var ang))
+                            tfs.AngleDeg = ang / 60000.0;
+                    }
+                    ThemeFillStyles.Add(tfs);
+                }
+            }
+            var fstyles = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "fontStyles");
+            if (fstyles != null)
+            {
+                foreach (var fp in fstyles.Elements().Where(e => e.Name.LocalName == "fontProps"))
+                {
+                    var colEl = fp.Elements().FirstOrDefault(e => e.Name.LocalName == "color")?.Elements().FirstOrDefault();
+                    var c = ParseDmlColor(colEl);
+                    ThemeFontStyles.Add(c != null ? (c.Value.Ref, c.Value.Mods) : ("phClr", new()));
+                }
+            }
+            _hasThemeVariants = ThemeClrVariants.Count > 0 &&
+                                ThemeStyleVariants.Count > 0 && ThemeFillStyles.Count > 0;
+            if (Trace)
+                Console.Error.WriteLine($"[theme] variants={_hasThemeVariants} clrVar={ThemeClrVariants.Count} " +
+                                        $"styleVar={ThemeStyleVariants.Count} fillStyles={ThemeFillStyles.Count} fontStyles={ThemeFontStyles.Count}");
         }
         catch { /* 主题解析失败则用默认值 */ }
+    }
+
+    private static int IntAttr(XElement el, string name)
+        => int.TryParse((string?)el.Attribute(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : 0;
+
+    /// <summary>读取页面 PageSheet 的变体索引单元格（0 基）；缺失或 65534 返回 -1。</summary>
+    private static int ReadVarIdx(XElement? sheet, string cellName)
+    {
+        if (sheet == null) return -1;
+        var cell = sheet.Elements().FirstOrDefault(c =>
+            c.Name.LocalName == "Cell" && (string?)c.Attribute("N") == cellName);
+        var v = (string?)cell?.Attribute("V");
+        if (v == null || !int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n)) return -1;
+        return n is >= 0 and < 100 ? n : -1;
+    }
+
+    /// <summary>
+    /// 解析 DrawingML 颜色元素（a:srgbClr / a:schemeClr / a:sysClr）及其子修饰
+    /// （a:shade/a:tint/a:lumMod/a:lumOff/a:satMod，值以 100000 = 100% 记）。
+    /// </summary>
+    private static (string Ref, List<(string Kind, double Val)> Mods)? ParseDmlColor(XElement? colorEl)
+    {
+        if (colorEl == null) return null;
+        string? r = colorEl.Name.LocalName switch
+        {
+            "srgbClr" => "#" + ((string?)colorEl.Attribute("val") ?? ""),
+            "schemeClr" => (string?)colorEl.Attribute("val"),
+            "sysClr" => (string?)colorEl.Attribute("lastClr"),
+            _ => null,
+        };
+        if (string.IsNullOrEmpty(r) || r == "#") return null;
+        var mods = new List<(string, double)>();
+        foreach (var m in colorEl.Elements())
+        {
+            var k = m.Name.LocalName;
+            if (k is not ("shade" or "tint" or "lumMod" or "lumOff" or "satMod" or "alpha")) continue;
+            if (double.TryParse((string?)m.Attribute("val"), NF, CultureInfo.InvariantCulture, out var v))
+                mods.Add((k, v / 100000.0));
+        }
+        return (r!, mods);
+    }
+
+    private static double SrgbToLin(double c)
+        => c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+    private static double LinToSrgb(double c)
+        => c <= 0.0031308 ? 12.92 * c : 1.055 * Math.Pow(c, 1 / 2.4) - 0.055;
+
+    private static (double H, double S, double L) RgbToHsl(double r, double g, double b)
+    {
+        double max = Math.Max(r, Math.Max(g, b)), min = Math.Min(r, Math.Min(g, b));
+        double l = (max + min) / 2, h = 0, s = 0;
+        if (max - min > 1e-9)
+        {
+            double d = max - min;
+            s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+            if (max == r) h = (g - b) / d + (g < b ? 6 : 0);
+            else if (max == g) h = (b - r) / d + 2;
+            else h = (r - g) / d + 4;
+            h /= 6;
+        }
+        return (h, s, l);
+    }
+
+    private static (double R, double G, double B) HslToRgb(double h, double s, double l)
+    {
+        if (s <= 1e-9) return (l, l, l);
+        double q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+        double p = 2 * l - q;
+        double Hue(double t)
+        {
+            if (t < 0) t += 1; if (t > 1) t -= 1;
+            if (t < 1.0 / 6) return p + (q - p) * 6 * t;
+            if (t < 0.5) return q;
+            if (t < 2.0 / 3) return p + (q - p) * (2.0 / 3 - t) * 6;
+            return p;
+        }
+        return (Hue(h + 1.0 / 3), Hue(h), Hue(h - 1.0 / 3));
+    }
+
+    /// <summary>
+    /// 应用 DrawingML 色彩修饰。a:shade / a:tint 在线性光空间作用于 sRGB 分量
+    ///（与 Visio 导出的官方 SVG 一致：45B664 shade 75000 = #3CA057，doc 调色板 38）；
+    /// a:lumMod / a:lumOff 在 HSL 的 L 上乘/加。
+    /// </summary>
+    private static string ApplyThemeMods(string hex, IReadOnlyList<(string Kind, double Val)>? mods)
+    {
+        if (mods == null || mods.Count == 0) return hex;
+        if (hex.Length != 7 || hex[0] != '#') return hex;
+        if (!int.TryParse(hex.AsSpan(1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var ri) ||
+            !int.TryParse(hex.AsSpan(3, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var gi) ||
+            !int.TryParse(hex.AsSpan(5, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var bi))
+            return hex;
+        double r = ri / 255.0, g = gi / 255.0, b = bi / 255.0;
+        foreach (var (kind, val) in mods)
+        {
+            switch (kind)
+            {
+                case "shade":
+                    r = LinToSrgb(Math.Clamp(SrgbToLin(r) * val, 0, 1));
+                    g = LinToSrgb(Math.Clamp(SrgbToLin(g) * val, 0, 1));
+                    b = LinToSrgb(Math.Clamp(SrgbToLin(b) * val, 0, 1));
+                    break;
+                case "tint":
+                    r = LinToSrgb(Math.Clamp(SrgbToLin(r) * val + (1 - val), 0, 1));
+                    g = LinToSrgb(Math.Clamp(SrgbToLin(g) * val + (1 - val), 0, 1));
+                    b = LinToSrgb(Math.Clamp(SrgbToLin(b) * val + (1 - val), 0, 1));
+                    break;
+                case "lumMod":
+                case "lumOff":
+                case "satMod":
+                {
+                    var (h, s, l) = RgbToHsl(r, g, b);
+                    if (kind == "lumMod") l = Math.Clamp(l * val, 0, 1);
+                    else if (kind == "lumOff") l = Math.Clamp(l + val, 0, 1);
+                    else s = Math.Clamp(s * val, 0, 1);
+                    (r, g, b) = HslToRgb(h, s, l);
+                    break;
+                }
+            }
+        }
+        return $"#{ToHex(r)}{ToHex(g)}{ToHex(b)}";
+        static string ToHex(double v) => ((int)Math.Clamp(Math.Round(v * 255), 0, 255)).ToString("x2");
     }
 
     /// <summary>
@@ -387,6 +628,30 @@ public static class VsdxParser
                 ? (string?)sheet.Attribute("FillStyle")
                 : (string?)sheet.Attribute("TextStyle");
         return parent == styleId ? null : StyleCellRaw(parent, cellName, depth + 1);
+    }
+
+    /// <summary>
+    /// 从文档样式表读 Paragraph 段的对齐单元格（HorzAlign/VerticalAlign），沿 TextStyle 链回溯。
+    /// StyleCellRaw 只找 StyleSheet 的直接子 &lt;Cell&gt;，而段落设置写在 Section N='Paragraph'
+    /// 的 Row 里，因此另开一路。形状自己没写 HorzAlign 时 Visio 是按样式链取值的
+    ///（zero-trust 大标题 1676 → TextStyle 3 → 6 Theme → HorzAlign=0 左对齐），
+    /// 旧实现一律回退 1（居中）导致整段标题被居中溢出。
+    /// </summary>
+    private static int? StyleParagraphInt(string? styleId, string cellName, int depth = 0)
+    {
+        if (styleId == null || depth > 6 ||
+            !int.TryParse(styleId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ||
+            !DocStyles.TryGetValue(id, out var sheet)) return null;
+        var sec = sheet.Elements().FirstOrDefault(e =>
+            e.Name.LocalName == "Section" && (string?)e.Attribute("N") == "Paragraph");
+        var row = sec?.Elements().FirstOrDefault(e => e.Name.LocalName == "Row");
+        var cell = row?.Elements().FirstOrDefault(c =>
+            c.Name.LocalName == "Cell" && (string?)c.Attribute("N") == cellName);
+        var v = (string?)cell?.Attribute("V");
+        if (!string.IsNullOrEmpty(v) &&
+            int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n)) return n;
+        var parent = (string?)sheet.Attribute("TextStyle");
+        return parent == styleId ? null : StyleParagraphInt(parent, cellName, depth + 1);
     }
 
     /// <summary>形状或其母版是否声明了 QuickStyleType&gt;=2（主题样式2D）。</summary>
@@ -727,6 +992,12 @@ public static class VsdxParser
             // 实例没写的字体/字号/颜色要继承母版根形状的 Character 段，
             // 否则「流程动作」这类母版设定的 10pt 会被默认值顶掉，文字被撑大后换行溢出。
             if (mrootEl != null) instStyle = instStyle.MergeText(ReadStyle(mrootEl, null, null));
+            if (mrootEl != null)
+            {
+                // 主题样式（QuickStyle）：实例/母版根/样式链的 QuickStyle 索引 → 主题变体配色与填充样式。
+                TryApplyThemeFill(shape, mrootEl, instStyle);
+                TryApplyThemeFont(shape, mrootEl, instStyle);
+            }
             // QuickStyle：容量块等形状自身不写填充色，颜色由母版 QuickStyleType>=2
             // 指向主题 accent（ms_diagrams 的块=accent1 #1BA1E2、rdf_sample 的 BOB）。
             // 只在实例完全没给填充色、也没渐变时套用；池形状有 FillGradient 段不会被误涂。
@@ -866,6 +1137,8 @@ public static class VsdxParser
             var M = Affine.Compose(parentM, mInst);
 
             var style = ReadStyle(shape, inherited, kEl);
+            TryApplyThemeFill(shape, kEl, style);
+            TryApplyThemeFont(shape, kEl, style);
             // 实例几何优先，但实例行里没写的单元格（如 EllipticalArcTo 的 B）要从 K 继承，
             // 否则会退化成默认值把弧画错。整段几何都没有时才完全用 K 的几何。
             RenderGeometry(shape, M, style, page, kEl);
@@ -897,6 +1170,8 @@ public static class VsdxParser
             // 顺序与 RenderMasterContent 一致：先画 Group 自身几何（背景），
             // 再叠子形状，最后画文字。
             var gStyle = ReadStyle(shape, inherited, null);
+            TryApplyThemeFill(shape, null, gStyle);
+            TryApplyThemeFont(shape, null, gStyle);
             RenderGeometry(shape, M2, gStyle, page);
             foreach (var ch in childShapes.Elements().Where(e => e.Name.LocalName == "Shape"))
                 RenderShape(ch, M2, masters, page, inherited, masterId, textOverrides,
@@ -963,6 +1238,8 @@ public static class VsdxParser
                 ? GetColor(ci, "LineColor", null) : null;
             if (fill != null || line != null) style2 = style2.WithColors(fill, line);
         }
+        TryApplyThemeFill(shape, null, style2);
+        TryApplyThemeFont(shape, null, style2);
         if (TryRenderConnector(shape, null, parentM, style2, page)) return;
 
         // 容器/泳道的标题条：几何与标题文字都不做纵向拉伸，然后整体贴到容器顶边。
@@ -1687,6 +1964,10 @@ public static class VsdxParser
                                         $"instFill={instanceStyle.FillForegnd ?? "-"} fill={fill ?? "-"} " +
                                         $"themed={fillThemed}");
             if (fill != null || line != null) style = style.WithColors(fill, line);
+            // 实例的填充来自主题 QuickStyle 时带渐变，母版根没有自己的渐变就一并继承过来。
+            if (fill != null && instanceStyle.GradientStops != null && style.GradientStops == null)
+                style = style.WithGradient(instanceStyle.GradientStops, instanceStyle.GradientAngle,
+                    instanceStyle.GradientDir);
             // 实例显式声明的透明度优先于母版/样式链：母版继承来的样式常把
             // FillForegndTrans 缓存成 0，会把实例设的半透明色条（如 db_schema 图例
             // FillForegndTrans=0.7）覆盖成不透明。仅作用于根形状，子形状各有自己的值。
@@ -1715,6 +1996,9 @@ public static class VsdxParser
             }
         }
         bool heading = IsHeadingShape(shape);
+        // 主题样式（QuickStyle）：母版根/子形状没显式颜色时按主题变体解析填充与文字色。
+        TryApplyThemeFill(shape, null, style);
+        TryApplyThemeFont(shape, null, style);
         // 标题条本身以及它的标题文字都放在「未纵向拉伸」的坐标系里，
         // 之后整体平移到容器顶边（见下面的 _headingTopScreen 对齐）。
         var Mh = heading && Math.Abs(M.D) > 1e-9
@@ -2505,6 +2789,9 @@ public static class VsdxParser
             double Opacity(double? trans)
                 => trans.HasValue ? Math.Clamp(1 - trans.Value, 0, 1) : 1;
 
+            if (Trace && hasGradient)
+                Console.Error.WriteLine($"  [grad] ID={shape.Attribute("ID")?.Value} ang={style.GradientAngle:0.####} dir={style.GradientDir} " +
+                    string.Join(" ", style.GradientStops!.Select(s => $"{s.Position:0.###}:{s.Color}@{s.Opacity:0.##}")));
             var path = new PathDrawable
             {
                 Fill = fill,
@@ -2512,6 +2799,7 @@ public static class VsdxParser
                 FillBkgnd = fill == null ? null : style.FillBkgnd,
                 GradientStops = hasGradient ? style.GradientStops : null,
                 GradientAngle = style.GradientAngle,
+                GradientDir = hasGradient ? style.GradientDir : 0,
                 Stroke = stroke,
                 StrokeWidth = strokeW,
                 NoFill = noFill,
@@ -2591,6 +2879,22 @@ public static class VsdxParser
                         curX = ex; curY = ey;
                         break;
                     }
+                    case "QuadBezTo":
+                    case "RelQuadBezTo":
+                    {
+                        // 二次贝塞尔：X/Y 终点、A/B 控制点（Rel 版按形状宽高归一化）。
+                        bool rq = t == "RelQuadBezTo";
+                        double qsx = rq ? gw : 1, qsy = rq ? gh : 1;
+                        double qex = RowDim(row, "X", shape, rq ? 0 : curX, mrow, inh) * qsx;
+                        double qey = RowDim(row, "Y", shape, rq ? 0 : curY, mrow, inh) * qsy;
+                        double qcx = RowDim(row, "A", shape, rq ? 0 : curX, mrow, inh) * qsx;
+                        double qcy = RowDim(row, "B", shape, rq ? 0 : curY, mrow, inh) * qsy;
+                        ProjectScreen(qcx, qcy, out var pqx, out var pqy);
+                        ToScreen(qex, qey, out var pqex, out var pqey);
+                        path.Commands.Add(new _Quad(pqx, pqy, pqex, pqey));
+                        curX = qex; curY = qey;
+                        break;
+                    }
                     case "ArcTo":
                     {
                         double ex = RowDim(row, "X", shape, 0, mrow, inh);
@@ -2619,6 +2923,7 @@ public static class VsdxParser
                         break;
                     }
                     case "EllipticalArcTo":
+                    case "RelEllipticalArcTo":
                     {
                         // Visio/ECMA-376 官方语义：A/B 是「弧上的一个点」（通常在弧中点附近），
                         // C 是长轴角度，D 是长短轴比。只让一条二次贝塞尔经过弧中点是不够的：
@@ -2626,10 +2931,16 @@ public static class VsdxParser
                         // 战略经营管理的开始/结束胶囊因此被画成带斜切角的八边形。
                         // 正确做法：用「两端点 + 弧上一点 + 长轴角 + 轴比」重建真椭圆，
                         // 再按 ≤90° 分段转成三次贝塞尔（切线连续，胶囊两端恢复成正圆弧）。
-                        double ex = RowDim(row, "X", shape, curX, mrow, inh);
-                        double ey = RowDim(row, "Y", shape, curY, mrow, inh);
-                        double midX = RowDim(row, "A", shape, curX, mrow, inh);
-                        double midY = RowDim(row, "B", shape, curY, mrow, inh);
+                        // RelEllipticalArcTo 的 X/Y/A/B 是相对形状宽高的归一化比例（0..1），
+                        // 与 RelMoveTo/RelLineTo 同一套坐标系，必须乘 gw/gh 还原（微软官方
+                        // Azure 图标组的圆角底块全是这种行；旧实现落到 default 直接丢掉整段弧，
+                        // 路径退化成一条对角线，整组图标看不见）。
+                        bool rel = t == "RelEllipticalArcTo";
+                        double esx = rel ? gw : 1, esy = rel ? gh : 1;
+                        double ex = RowDim(row, "X", shape, rel ? 0 : curX, mrow, inh) * esx;
+                        double ey = RowDim(row, "Y", shape, rel ? 0 : curY, mrow, inh) * esy;
+                        double midX = RowDim(row, "A", shape, rel ? 0 : curX, mrow, inh) * esx;
+                        double midY = RowDim(row, "B", shape, rel ? 0 : curY, mrow, inh) * esy;
                         // C/D 不是长度，且公式常见 Width/Height*0.9 这类除法；EvalFormula 只支持
                         // 「名字*常数」的部分匹配，会把 Height*0.9 误当成整个公式（office_plan
                         // 的 D=1.02 被算成 13.48，重建出上万英寸的假椭圆）。这类公式直接用缓存 V。
@@ -2829,6 +3140,7 @@ public static class VsdxParser
            a.FillPatternIndex == b.FillPatternIndex &&
            a.FillBkgnd == b.FillBkgnd &&
            a.GradientAngle == b.GradientAngle &&
+           a.GradientDir == b.GradientDir &&
            ReferenceEquals(a.GradientStops, b.GradientStops) &&
            a.Stroke == b.Stroke &&
            Math.Abs(a.StrokeWidth - b.StrokeWidth) < 1e-9 &&
@@ -3092,7 +3404,13 @@ public static class VsdxParser
         if (tw <= 0.15) tw = frameW > 0.15 ? frameW : ownW;
         if (tw > 0.15) td.MaxWidth = tw * Math.Max(scaleX, 1e-6) * 1.2;
 
-        td.HorizontalAlignment = ParagraphInt(shape, "HorzAlign") ?? (inh != null ? ParagraphInt(inh, "HorzAlign") : null) ?? 1;
+        // 段落对齐沿「形状 Paragraph 段 → 母版 → TextStyle 样式链 → 默认居中」取，
+        // 样式链这级以前漏了：形状没写 HorzAlign 的标题/标签全被当成居中。
+        td.HorizontalAlignment = ParagraphInt(shape, "HorzAlign")
+            ?? (inh != null ? ParagraphInt(inh, "HorzAlign") : null)
+            ?? StyleParagraphInt((string?)shape.Attribute("TextStyle"), "HorzAlign")
+            ?? (inh != null ? StyleParagraphInt((string?)inh.Attribute("TextStyle"), "HorzAlign") : null)
+            ?? 1;
         td.VerticalAlignment = CellInt(shape, "VerticalAlign") ?? (inh != null ? CellInt(inh, "VerticalAlign") : null) ?? 1;
         var tabStops = ReadTabStops(tabSource ?? shape);
         td.TabStops = tabStops;
@@ -3125,14 +3443,20 @@ public static class VsdxParser
             };
             var topLeft = ownM.Apply(tx - tw / 2, ty + th / 2 + anchorShift);
             var botRight = ownM.Apply(tx + tw / 2, ty - th / 2 + anchorShift);
+            // FlipX/FlipY（以及旋转接近 180°）会把「上/左角」映射到页面的另一侧，
+            // 直接按 topLeft − botRight 求宽高会得到负值（clamp 成 0.01 的扁盒子，
+            // 文字于是掉到白卡片下面 —— m365-zero-trust-deployment-plan 的太极卡片即如此）。
+            // 取两角的 min/max 才是翻转安全的矩形。
+            double boxX0 = Math.Min(topLeft.X, botRight.X), boxX1 = Math.Max(topLeft.X, botRight.X);
+            double boxY0 = Math.Min(topLeft.Y, botRight.Y), boxY1 = Math.Max(topLeft.Y, botRight.Y);
             double ml = Math.Max(0, GetDim(shape, "LeftMargin", inh, 0));
             double mr = Math.Max(0, GetDim(shape, "RightMargin", inh, 0));
             double mt = Math.Max(0, GetDim(shape, "TopMargin", inh, 0));
             double mb = Math.Max(0, GetDim(shape, "BottomMargin", inh, 0));
-            td.BoxLeft = topLeft.X + ml;
-            td.BoxTop = page.Height - topLeft.Y + mt;
-            td.BoxWidth = Math.Max(0.01, botRight.X - topLeft.X - ml - mr);
-            td.BoxHeight = Math.Max(0.01, topLeft.Y - botRight.Y - mt - mb);
+            td.BoxLeft = boxX0 + ml;
+            td.BoxTop = page.Height - boxY1 + mt;
+            td.BoxWidth = Math.Max(0.01, boxX1 - boxX0 - ml - mr);
+            td.BoxHeight = Math.Max(0.01, boxY1 - boxY0 - mt - mb);
         }
 
         td.Include(sx, sy);
@@ -3473,6 +3797,24 @@ public static class VsdxParser
                     case "EllipticalArcTo":
                         x = RowDim(row, "X", shape, 0); y = RowDim(row, "Y", shape, 0);
                         curX = x; curY = y; break;
+                    case "RelEllipticalArcTo":
+                    {
+                        // 归一化坐标：X/Y/A/B 都按形状宽高等比还原（与 RenderGeometry 一致）
+                        x = RowDim(row, "X", shape, 0) * gw; y = RowDim(row, "Y", shape, 0) * gh;
+                        var mq = M.Apply(RowDim(row, "A", shape, 0) * gw, RowDim(row, "B", shape, 0) * gh);
+                        acc.Include(mq.X, mq.Y);   // 弧上一点也计入，避免只取端点导致包围盒偏小
+                        curX = x; curY = y; break;
+                    }
+                    case "QuadBezTo":
+                    case "RelQuadBezTo":
+                    {
+                        bool rq = t == "RelQuadBezTo";
+                        double qsx = rq ? gw : 1, qsy = rq ? gh : 1;
+                        x = RowDim(row, "X", shape, 0) * qsx; y = RowDim(row, "Y", shape, 0) * qsy;
+                        var qc = M.Apply(RowDim(row, "A", shape, 0) * qsx, RowDim(row, "B", shape, 0) * qsy);
+                        acc.Include(qc.X, qc.Y);
+                        curX = x; curY = y; break;
+                    }
                     case "Ellipse":
                     {
                         // 椭圆的包围盒必须含半径，否则内容包围盒只剩圆心点，
@@ -3755,20 +4097,148 @@ public static class VsdxParser
             }
         }
 
-        // 形如 Width*0.5 / User.Margin*2 / Geometry4.NoShow*1（名字可带 User./GeometryN. 前缀）
-        var m = Regex.Match(f, @"(?:Sheet\.\d+!)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*\*\s*([0-9]*\.?[0-9]+(?:[eE][-+]?\d+)?)");
-        if (m.Success)
+        // 四则运算表达式（含宽度/高度/User./GeometryN./Scratch. 引用）。
+        // 必须整串都能解析才采用结果；解析不了就返回 null，让调用方回退到单元格的 V 缓存
+        //（Visio 已经把这格算好了）。旧实现用正则抓「名字*常数」子串：
+        // `Width*0+Scratch.Y1` 被截成 Width*0 = 0、`Width*1-Scratch.X1` 被截成 Width，
+        // 于是 zero-trust 图标（圆角矩形 = 4 段 EllipticalArcTo + Width*0+Scratch.X1 坐标）
+        // 的所有几何点塌成 0 —— 椭圆弧拟合失败、路径被判成开放而丢掉填充，整组图标不显示。
+        if (_evalDepth > 8) return null;
+        _evalDepth++;
+        try
         {
-            if (!double.TryParse(m.Groups[2].Value, NF, CultureInfo.InvariantCulture, out var k)) return null;
-            var baseVal = ResolveName(owner, m.Groups[1].Value, inh);
-            return baseVal.HasValue ? baseVal.Value * k : (double?)null;
+            int pos = 0;
+            var v = ParseSum(f, ref pos, owner, inh);
+            if (!v.HasValue) return null;
+            SkipWs(f, ref pos);
+            return pos == f.Length ? v.Value : (double?)null;
         }
-        // 单独的名字（如 Width / User.TextStacked / Geometry4.NoShow）
-        var m2 = Regex.Match(f, @"(?:Sheet\.\d+!)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)");
-        if (m2.Success && m2.Length == f.Length)
-            return ResolveName(owner, m2.Groups[1].Value, inh);
+        finally { _evalDepth--; }
+    }
 
-        if (double.TryParse(f, NF, CultureInfo.InvariantCulture, out var d)) return d;
+    [ThreadStatic] private static int _evalDepth;
+
+    private static void SkipWs(string s, ref int pos)
+    {
+        while (pos < s.Length && char.IsWhiteSpace(s[pos])) pos++;
+    }
+
+    /// <summary>加减（最低优先级），Visio 公式里允许任意空白。</summary>
+    private static double? ParseSum(string s, ref int pos, XElement owner, XElement? inh)
+    {
+        var v = ParseProduct(s, ref pos, owner, inh);
+        if (!v.HasValue) return null;
+        while (true)
+        {
+            SkipWs(s, ref pos);
+            if (pos >= s.Length) break;
+            char op = s[pos];
+            if (op != '+' && op != '-') break;
+            pos++;
+            var r = ParseProduct(s, ref pos, owner, inh);
+            if (!r.HasValue) return null;
+            v = op == '+' ? v.Value + r.Value : v.Value - r.Value;
+        }
+        return v;
+    }
+
+    private static double? ParseProduct(string s, ref int pos, XElement owner, XElement? inh)
+    {
+        var v = ParseUnary(s, ref pos, owner, inh);
+        if (!v.HasValue) return null;
+        while (true)
+        {
+            SkipWs(s, ref pos);
+            if (pos >= s.Length) break;
+            char op = s[pos];
+            if (op != '*' && op != '/') break;
+            pos++;
+            var r = ParseUnary(s, ref pos, owner, inh);
+            if (!r.HasValue) return null;
+            if (op == '*') v = v.Value * r.Value;
+            else
+            {
+                if (Math.Abs(r.Value) < 1e-12) return null;   // 除零：放弃求值，回退缓存
+                v = v.Value / r.Value;
+            }
+        }
+        return v;
+    }
+
+    private static double? ParseUnary(string s, ref int pos, XElement owner, XElement? inh)
+    {
+        SkipWs(s, ref pos);
+        if (pos < s.Length && (s[pos] == '-' || s[pos] == '+'))
+        {
+            char sign = s[pos++];
+            var u = ParseUnary(s, ref pos, owner, inh);
+            if (!u.HasValue) return null;
+            return sign == '-' ? -u.Value : u.Value;
+        }
+        return ParsePower(s, ref pos, owner, inh);
+    }
+
+    private static double? ParsePower(string s, ref int pos, XElement owner, XElement? inh)
+    {
+        var v = ParsePrimary(s, ref pos, owner, inh);
+        if (!v.HasValue) return null;
+        SkipWs(s, ref pos);
+        if (pos < s.Length && s[pos] == '^')
+        {
+            pos++;
+            var e = ParseUnary(s, ref pos, owner, inh);
+            if (!e.HasValue) return null;
+            return Math.Pow(v.Value, e.Value);
+        }
+        return v;
+    }
+
+    /// <summary>原子：括号、数字（含科学计数法）、名字引用。函数调用/带单位数字一律放弃求值
+    /// （返回 null → 调用方用 V 缓存），不做半截猜测。</summary>
+    private static double? ParsePrimary(string s, ref int pos, XElement owner, XElement? inh)
+    {
+        SkipWs(s, ref pos);
+        if (pos >= s.Length) return null;
+        char ch = s[pos];
+        if (ch == '(')
+        {
+            pos++;
+            var v = ParseSum(s, ref pos, owner, inh);
+            SkipWs(s, ref pos);
+            if (!v.HasValue || pos >= s.Length || s[pos] != ')') return null;
+            pos++;
+            return v;
+        }
+        if (char.IsDigit(ch) || ch == '.')
+        {
+            int start = pos;
+            while (pos < s.Length && (char.IsDigit(s[pos]) || s[pos] == '.')) pos++;
+            if (pos < s.Length && (s[pos] == 'e' || s[pos] == 'E'))
+            {
+                int save = pos;
+                pos++;
+                if (pos < s.Length && (s[pos] == '+' || s[pos] == '-')) pos++;
+                if (pos < s.Length && char.IsDigit(s[pos]))
+                    while (pos < s.Length && char.IsDigit(s[pos])) pos++;
+                else pos = save;
+            }
+            if (!double.TryParse(s.Substring(start, pos - start), NF, CultureInfo.InvariantCulture, out var d))
+                return null;
+            // 数字后紧跟字母是单位（1DL / 2mm / 3deg），换算不在这里做
+            if (pos < s.Length && char.IsLetter(s[pos])) return null;
+            return d;
+        }
+        if (char.IsLetter(ch) || ch == '_')
+        {
+            int start = pos;
+            while (pos < s.Length && (char.IsLetterOrDigit(s[pos]) || s[pos] == '_' ||
+                                      s[pos] == '.' || s[pos] == '!')) pos++;
+            var name = s.Substring(start, pos - start);
+            int after = pos;
+            SkipWs(s, ref pos);
+            if (pos < s.Length && s[pos] == '(') { pos = after; return null; }  // 函数调用不在此求值
+            return ResolveName(owner, name, inh);
+        }
         return null;
     }
 
@@ -3874,6 +4344,42 @@ public static class VsdxParser
             }
             return null;
         }
+        // Scratch.X1/Y2/…：Scratch 段的第 N 行（Visio 公式里行号从 1 起，IX 从 0 起）。
+        // 微软官方图标把圆角半径等中间量放 Scratch（Scratch.X1 = MIN(Width/2,…)，
+        // Scratch.X2 = Scratch.X1*0.2929），几何行公式引用它们。
+        var scm = Regex.Match(nm, @"^Scratch\.([A-Za-z])(\d+)$", RegexOptions.IgnoreCase);
+        if (scm.Success)
+        {
+            string cellName = scm.Groups[1].Value.ToUpperInvariant();
+            string rowIx = (int.Parse(scm.Groups[2].Value, CultureInfo.InvariantCulture) - 1)
+                .ToString(CultureInfo.InvariantCulture);
+            foreach (var src in new[] { owner, inh })
+            {
+                if (src == null) continue;
+                var sec = src.Elements().FirstOrDefault(e =>
+                    e.Name.LocalName == "Section" && (string?)e.Attribute("N") == "Scratch");
+                if (sec == null) continue;
+                var rows = sec.Elements().Where(e => e.Name.LocalName == "Row").ToList();
+                var row = rows.FirstOrDefault(e => ((string?)e.Attribute("IX") ?? "") == rowIx);
+                if (row == null && int.TryParse(rowIx, out var ri) && ri >= 0 && ri < rows.Count)
+                    row = rows[ri];
+                var c = row?.Elements().FirstOrDefault(x =>
+                    x.Name.LocalName == "Cell" && string.Equals((string?)x.Attribute("N"), cellName,
+                        StringComparison.OrdinalIgnoreCase));
+                if (c == null) continue;
+                // 优先 V 缓存（Visio 已算好）；缺失时才求值自身公式。
+                var s = (string?)c.Attribute("V");
+                if (s != null && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var sv))
+                    return sv;
+                var cf = (string?)c.Attribute("F");
+                if (cf != null)
+                {
+                    var rv = EvalFormula(cf, src, null);
+                    if (rv.HasValue) return rv;
+                }
+            }
+            return null;
+        }
         switch (nm.ToLowerInvariant())
         {
             case "width": return GetDimNullable(owner, "Width", inh);
@@ -3918,9 +4424,23 @@ public static class VsdxParser
             var pv = (string?)posCell?.Attribute("V");
             if (pv != null && double.TryParse(pv, NF, CultureInfo.InvariantCulture, out var pd))
                 pos = pd;
-            stops.Add(new GradientStopDef(pos, color));
+            // GradientStopColorTrans：0=不透明 → 色标不透明度 1-x。
+            double opacity = 1;
+            var trCell = row.Elements().FirstOrDefault(c =>
+                c.Name.LocalName == "Cell" && (string?)c.Attribute("N") == "GradientStopColorTrans");
+            var trv = (string?)trCell?.Attribute("V");
+            if (trv != null && double.TryParse(trv, NF, CultureInfo.InvariantCulture, out var td))
+                opacity = Math.Clamp(1 - td, 0, 1);
+            stops.Add(new GradientStopDef(pos, color) { Opacity = opacity });
         }
-        if (stops.Count < 2) return null;
+        if (stops.Count == 0) return null;
+        if (stops.Count == 1)
+        {
+            // 只有一行色标：Visio 把另一端隐式视为白色（EngineeringProblem 磁带内孔
+            // dir=4 只写了 #848484@1，官方导出是 #FFFFFF@0 → #848484@1）。
+            if (stops[0].Position > 0.001) stops.Insert(0, new GradientStopDef(0, "#FFFFFF"));
+            else stops.Add(new GradientStopDef(1, "#FFFFFF"));
+        }
         stops.Sort((a, b) => a.Position.CompareTo(b.Position));
         return stops;
     }
@@ -3951,6 +4471,235 @@ public static class VsdxParser
         return ThemeAccents[accentIndex];
     }
 
+    /// <summary>样式表 TextStyle 链上的 Character 段 Row（IX=0）。Visio 把字体/字号/粗斜体
+    /// 写在 StyleSheet 的 Section N='Character' 里（Flow Normal 字号 0.1111 = 8pt、
+    /// Normal 0.125、Guide Line 0.125），不是 StyleSheet 的直接 Cell。</summary>
+    private static XElement? StyleCharacterRow(string? styleId, int depth = 0)
+    {
+        if (styleId == null || depth > 6 ||
+            !int.TryParse(styleId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ||
+            !DocStyles.TryGetValue(id, out var sheet)) return null;
+        var ch = sheet.Elements().FirstOrDefault(e => e.Name.LocalName == "Section" &&
+            ((string?)e.Attribute("N") == "Character" || (string?)e.Attribute("N") == "Character1"));
+        var row = ch?.Elements().FirstOrDefault(e => e.Name.LocalName == "Row");
+        if (row != null) return row;
+        var parent = (string?)sheet.Attribute("TextStyle");
+        return parent == styleId ? null : StyleCharacterRow(parent, depth + 1);
+    }
+
+    /// <summary>TextStyle 链上的 Character 段颜色是否为 "Themed"（Visio 主题文字）。</summary>
+    private static bool TextChainIsThemed(string? styleId, int depth = 0)
+    {
+        if (styleId == null || depth > 6 ||
+            !int.TryParse(styleId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ||
+            !DocStyles.TryGetValue(id, out var sheet)) return false;
+        var ch = sheet.Elements().FirstOrDefault(e => e.Name.LocalName == "Section" &&
+            ((string?)e.Attribute("N") == "Character" || (string?)e.Attribute("N") == "Character1"));
+        var row = ch?.Elements().FirstOrDefault(e => e.Name.LocalName == "Row");
+        var col = row?.Elements().FirstOrDefault(c =>
+            c.Name.LocalName == "Cell" && (string?)c.Attribute("N") == "Color");
+        if (col != null)
+        {
+            var v = (string?)col.Attribute("V");
+            return v != null && v.Trim().Equals("Themed", StringComparison.OrdinalIgnoreCase);
+        }
+        var parent = (string?)sheet.Attribute("TextStyle");
+        return parent != styleId && TextChainIsThemed(parent, depth + 1);
+    }
+
+    /// <summary>
+    /// 读取 QuickStyle* 单元格：只看形状自身与母版根自身的 Cell。
+    /// 不沿 FillStyle/TextStyle 链回退——"Theme" 样式表也写着 QuickStyle*Color=100，
+    /// 但它们的形状（EngineeringProblem 的 WD-40 罐、磁带）实际是显式纯色/无填充，
+    /// 回退会把它们错误染成主题渐变。
+    /// </summary>
+    private static int? QsCellInt(XElement shape, XElement? masterRoot, string cellName)
+    {
+        var v = CellInt(shape, cellName);
+        if (v != null) return v;
+        if (masterRoot != null) return CellInt(masterRoot, cellName);
+        return null;
+    }
+
+    /// <summary>QuickStyle 颜色索引 → #RRGGBB：100..106 = 当前变体配色 varColor1..7；
+    /// 0=dk1、1=lt1、2..7=accent1..6。</summary>
+    private static string? ThemeQuickColor(int v)
+    {
+        if (v is >= 100 and < 107)
+        {
+            int ci = v - 100;
+            if (_pageVarColorIdx >= 0 && _pageVarColorIdx < ThemeClrVariants.Count)
+            {
+                var cols = ThemeClrVariants[_pageVarColorIdx];
+                if (ci < cols.Length && !string.IsNullOrEmpty(cols[ci])) return cols[ci];
+            }
+            return null;
+        }
+        return v switch
+        {
+            0 => ThemeDk1,
+            1 => ThemeLt1,
+            2 => ThemeAccents[0],
+            3 => ThemeAccents[1],
+            4 => ThemeAccents[2],
+            5 => ThemeAccents[3],
+            6 => ThemeAccents[4],
+            7 => ThemeAccents[5],
+            _ => null,
+        };
+    }
+
+    /// <summary>主题颜色引用名（phClr/lt1/dk1/lt2/dk2/accentN/#hex）→ #RRGGBB。</summary>
+    private static string? ResolveThemeColor(string refName, string? phClr)
+    {
+        if (refName.StartsWith('#')) return ColorUtil.Parse(refName) ?? refName.ToLowerInvariant();
+        switch (refName.ToLowerInvariant())
+        {
+            case "phclr": return phClr;
+            case "dk1": case "tx1": return ThemeDk1;
+            case "lt1": case "bg1": return ThemeLt1;
+            case "dk2": case "tx2": return ThemeDk2;
+            case "lt2": case "bg2": return ThemeLt2;
+        }
+        if (refName.StartsWith("accent", StringComparison.OrdinalIgnoreCase) &&
+            int.TryParse(refName.AsSpan(6), out var ai) && ai >= 1 && ai <= 6)
+            return ThemeAccents[ai - 1];
+        return null;
+    }
+
+    /// <summary>形状/母版根是否自带显式填充：FillForegnd 是字面色（非 "Themed"），
+    /// 或 FillStyle 链里写了字面填充色，或启用了 FillGradient。样式链里的 "Themed"
+    /// 不算显式（那正是 QuickStyle 主题填充要解析的东西）。</summary>
+    private static bool HasExplicitFillStyle(XElement el)
+    {
+        var raw = CellVal(el, "FillForegnd");
+        if (raw == null)
+        {
+            var fillStyle = (string?)el.Attribute("FillStyle");
+            if (fillStyle != null) raw = StyleCellRaw(fillStyle, "FillForegnd");
+        }
+        if (raw != null)
+        {
+            raw = raw.Trim();
+            if (raw.Length > 0 && !raw.Equals("Themed", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return CellVal(el, "FillGradientEnabled") is "1";
+    }
+
+    /// <summary>
+    /// 应用主题样式（QuickStyle）填充：形状/母版/样式链的 QuickStyleFillColor + QuickStyleFillMatrix
+    /// 指向 theme1.xml 的变体配色与 fillStyleLst。仅在形状没有显式填充/渐变时生效。
+    /// </summary>
+    private static bool TryApplyThemeFill(XElement shape, XElement? masterRoot, Style st)
+    {
+        if (!_hasThemeVariants || _pageVarColorIdx < 0 || _pageVarStyleIdx < 0) return false;
+        if (st.FillForegnd != null || st.GradientStops != null) return false;
+        if (st.FillPattern == 0) return false;
+        // 母版根形状自己写了显式填充（含 THEMEGUARD 保护色的字面色）或渐变时，
+        // QuickStyle 只是遗留的默认样式，不能盖掉母版填充——否则实例的 instFill
+        // 会在 RenderMasterContent 里覆盖母版根（战略经营管理的「开始/结束」胶囊
+        // 明明是 THEMEGUARD(#1a3b88)，却被染成主题变体色 #4f88bb）。
+        if (masterRoot != null && HasExplicitFillStyle(masterRoot)) return false;
+        var qfc = QsCellInt(shape, masterRoot, "QuickStyleFillColor");
+        var qfm = QsCellInt(shape, masterRoot, "QuickStyleFillMatrix");
+        if (qfc == null || qfm == null) return false;
+        var ph = ThemeQuickColor(qfc.Value);
+        if (ph == null) return false;
+        int fsIdx;
+        if (qfm.Value >= 100)
+        {
+            fsIdx = 0;
+            int vi = qfm.Value - 100;
+            if (_pageVarStyleIdx < ThemeStyleVariants.Count)
+            {
+                var arr = ThemeStyleVariants[_pageVarStyleIdx];
+                if (vi >= 0 && vi < arr.Length) fsIdx = arr[vi][0];
+            }
+        }
+        else fsIdx = qfm.Value;
+        if (fsIdx < 1 || fsIdx > ThemeFillStyles.Count) return false;
+        var fs = ThemeFillStyles[fsIdx - 1];
+        if (fs.IsGradient && fs.Stops.Count >= 2)
+        {
+            var stops = new List<GradientStopDef>();
+            foreach (var s in fs.Stops)
+            {
+                var c = ResolveThemeColor(s.Ref, ph);
+                if (c == null) return false;
+                stops.Add(new GradientStopDef(s.Pos, ApplyThemeMods(c, s.Mods)));
+            }
+            st.GradientStops = stops;
+            // 渲染端现有线性公式与 SVG rotate(θ) 等价需 a=-θ（ms_diagrams 的 π/2 恰好自反）；
+            // 主题 fillStyle 的 a:lin ang 就是 Visio 写给 SVG 的 rotate 角。
+            st.GradientAngle = -fs.AngleDeg * Math.PI / 180.0;
+            st.GradientDir = 0;
+            st.FillForegnd = stops[0].Color;
+            if (Trace)
+                Console.Error.WriteLine($"  [qs-fill] ID={shape.Attribute("ID")?.Value} grad stops={stops.Count} " +
+                                        $"ang={fs.AngleDeg} ph={ph} c0={stops[0].Color}");
+            return true;
+        }
+        st.FillForegnd = ApplyThemeMods(ph, fs.Mods);
+        if (Trace)
+            Console.Error.WriteLine($"  [qs-fill] ID={shape.Attribute("ID")?.Value} solid={st.FillForegnd} ph={ph} fs={fsIdx}");
+        return true;
+    }
+
+    /// <summary>
+    /// 应用主题样式（QuickStyle）文字色：QuickStyleFontMatrix → fontStyles 项
+    ///（themed 白字来自 lt1；phClr 项取 QuickStyleFontColor 解析的颜色）。
+    /// </summary>
+    private static bool TryApplyThemeFont(XElement shape, XElement? masterRoot, Style st)
+    {
+        if (!_hasThemeVariants || _pageVarColorIdx < 0 || _pageVarStyleIdx < 0) return false;
+        if (st.TextColor != null) return false;
+        var qfm = QsCellInt(shape, masterRoot, "QuickStyleFontMatrix");
+        if (qfm == null || ThemeFontStyles.Count == 0)
+        {
+            // 没有 FontMatrix：主题文字（Themed，来自 Theme 样式表）+ QuickStyleVariation 的文字
+            // 对比位（bit2）→ 当前变体主色的深色版（EngineeringProblem 的 WD-40 标签 #225B32
+            // = 45B664 的 HSL L×0.5）。
+            int qv = CellInt(shape, "QuickStyleVariation") ?? 0;
+            var ts = (string?)shape.Attribute("TextStyle")
+                     ?? (masterRoot != null ? (string?)masterRoot.Attribute("TextStyle") : null);
+            if ((qv & 2) != 0 && TextChainIsThemed(ts))
+            {
+                var acc = ThemeQuickColor(100);
+                if (acc != null)
+                {
+                    st.TextColor = ApplyThemeMods(acc, new[] { ("lumMod", 0.5) });
+                    if (Trace)
+                        Console.Error.WriteLine($"  [qs-font] ID={shape.Attribute("ID")?.Value} themed-dark={st.TextColor}");
+                    return true;
+                }
+            }
+            return false;
+        }
+        int fi;
+        if (qfm.Value >= 100)
+        {
+            fi = 0;
+            int vi = qfm.Value - 100;
+            if (_pageVarStyleIdx < ThemeStyleVariants.Count)
+            {
+                var arr = ThemeStyleVariants[_pageVarStyleIdx];
+                if (vi >= 0 && vi < arr.Length) fi = arr[vi][3];
+            }
+        }
+        else fi = qfm.Value;
+        if (fi < 1 || fi > ThemeFontStyles.Count) return false;
+        string? ph = null;
+        var qfc = QsCellInt(shape, masterRoot, "QuickStyleFontColor");
+        if (qfc != null) ph = ThemeQuickColor(qfc.Value);
+        var (rf, mods) = ThemeFontStyles[fi - 1];
+        var c = ResolveThemeColor(rf, ph);
+        if (c == null) return false;
+        st.TextColor = ApplyThemeMods(c, mods);
+        if (Trace)
+            Console.Error.WriteLine($"  [qs-font] ID={shape.Attribute("ID")?.Value} color={st.TextColor} fi={fi} ref={rf}");
+        return true;
+    }
+
     private static Style ReadStyle(XElement shape, Style? inherited, XElement? inh)
     {
         // 样式引用缺失时沿母版回退（Visio 语义）：aspose 脑图的连接线实例没写 LineStyle，
@@ -3977,6 +4726,9 @@ public static class VsdxParser
         st.FillTrans = GetDimNullable(shape, "FillForegndTrans", inh) ?? StyleDim(fillStyle, "FillForegndTrans");
         st.LineTrans = GetDimNullable(shape, "LineColorTrans", inh) ?? StyleDim(lineStyle, "LineColorTrans");
         st.GradientAngle = GetDim(shape, "FillGradientAngle", null, Math.PI / 2);
+        // 渐变类型：0=线性，1..7=径向（Visio FillGradientDir）。
+        st.GradientDir = CellInt(shape, "FillGradientDir")
+                         ?? (inh != null ? CellInt(inh, "FillGradientDir") : null) ?? 0;
         // 渐变填充：色标在 FillGradient 段。多数文件用 FillGradientEnabled=1 显式开启
         //（池背景 ms_diagrams 就是 FillPattern=0 + Enabled=1）。但有些模板（aspose_sample
         // 标题块两侧的浅蓝弧线）不写该单元格、只保留 FillGradient 段，Visio 仍按渐变绘制；
@@ -3990,14 +4742,23 @@ public static class VsdxParser
         // 旧实现只在有 Character 段时读样式链，这些节点文字全部掉成黑色）。
         st.TextColor = StyleColor(textStyle, "Color");
         {
-            var sz0 = StyleCellRaw(textStyle, "Size");
+            // 样式表 TextStyle 链的 Character 段（字号/字体/粗斜体）。形状自己没有 Character 段时
+            // 必须从这里回退，否则字号退回默认 12pt——EngineeringProblem 的流程形状
+            //（TextStyle 7 = Flow Normal，字号 0.1111=8pt）文字偏大，胶囊/菱形文字换行溢出。
+            var srow = StyleCharacterRow(textStyle);
+            var sz0 = srow != null ? CellRaw(srow, "Size") : StyleCellRaw(textStyle, "Size");
             if (sz0 != null && double.TryParse(sz0, NF, CultureInfo.InvariantCulture, out var z0))
             {
-                var fsr0 = StyleDim(textStyle, "FontScale") ?? 1;
+                double fsr0 = 1;
+                var fsraw = srow != null ? CellRaw(srow, "FontScale") : StyleCellRaw(textStyle, "FontScale");
+                if (fsraw != null && double.TryParse(fsraw, NF, CultureInfo.InvariantCulture, out var fv0))
+                    fsr0 = fv0;
+                else fsr0 = StyleDim(textStyle, "FontScale") ?? 1;
                 st.CharSize = z0 * (fsr0 > 1e-6 ? fsr0 : 1);
             }
-            st.FontFamily = ResolveFontName(StyleCellRaw(textStyle, "Font"));
-            var sty0 = StyleCellRaw(textStyle, "Style");
+            st.FontFamily = ResolveFontName(srow != null ? CellRaw(srow, "Font") : StyleCellRaw(textStyle, "Font"))
+                            ?? ResolveFontName(srow != null ? CellRaw(srow, "AsianFont") : null);
+            var sty0 = srow != null ? CellRaw(srow, "Style") : StyleCellRaw(textStyle, "Style");
             if (sty0 != null && int.TryParse(sty0, NumberStyles.Integer, CultureInfo.InvariantCulture, out var bits0))
             {
                 if ((bits0 & 1) != 0) st.Bold = true;

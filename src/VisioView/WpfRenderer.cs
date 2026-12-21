@@ -263,6 +263,16 @@ public static class WpfRenderer
             tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double naturalW = tb.DesiredSize.Width;
             double tx = 0;
+            // Visio 的文本块宽度就是 TxtWidth：文字明显超出（超过 20% 余量，涵盖字体度量差异）
+            // 时 Visio 是折行而不是溢出（zero-trust 大标题：10.5in 框装 79 个字符 → 两行左对齐）。
+            // 余量以内仍按原逻辑不折行，避免比 Visio 字体略宽的标签被拦腰折断。
+            if (naturalW > bw * 1.2)
+            {
+                tb.Width = bw;
+                tb.TextWrapping = TextWrapping.Wrap;
+                tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                naturalW = bw;
+            }
             if (t.HorizontalAlignment != 0)
             {
                 if (naturalW > bw)
@@ -398,6 +408,27 @@ public static class WpfRenderer
     {
         if (p.GradientStops is { Count: >= 2 } stops)
         {
+            // 径向渐变（Visio FillGradientDir 1..7）：源头按官方 SvgPublish 输出实测映射
+            //（dir=4 → 顶边中心 cx=0.5,cy=0,r=1.1，见 EngineeringProblem 的磁带内孔）。
+            if (p.GradientDir is >= 1 and <= 7)
+            {
+                var (ox, oy) = p.GradientDir switch
+                {
+                    1 => (1.0, 1.0), 2 => (0.0, 1.0), 3 => (0.5, 0.5), 4 => (0.5, 0.0),
+                    5 => (0.5, 1.0), 6 => (1.0, 0.0), _ => (0.0, 0.0),
+                };
+                var rb = new RadialGradientBrush
+                {
+                    Center = new Point(ox, oy),
+                    GradientOrigin = new Point(ox, oy),
+                    RadiusX = 1.1,
+                    RadiusY = 1.1,
+                    GradientStops = GradientStopOffsets(stops, p.FillOpacity),
+                    MappingMode = BrushMappingMode.RelativeToBoundingBox,
+                };
+                rb.Freeze();
+                return rb;
+            }
             // Visio 角度：0°=左→右，90°=下→上（内部 Y 轴向上）。
             // 屏幕 Y 向下，所以 90° 时渐变应从上(pos=0)到下(pos=1)。
             double ang = p.GradientAngle;
@@ -432,7 +463,8 @@ public static class WpfRenderer
         foreach (var s in stops)
         {
             var c = ColorFromHex(s.Color);
-            if (opacity < 0.999) c.A = (byte)Math.Clamp(Math.Round(opacity * 255), 0, 255);
+            double a = Math.Clamp(s.Opacity, 0, 1) * Math.Clamp(opacity < 0.999 ? opacity : 1, 0, 1);
+            if (a < 0.999) c.A = (byte)Math.Clamp(Math.Round(a * 255), 0, 255);
             coll.Add(new GradientStop(c, Math.Clamp(s.Position, 0, 1)));
         }
         return coll;
