@@ -681,6 +681,10 @@ public static class VsdxParser
                                       (string?)c.Attribute("N") == cellName)) return;
         var raw = StyleCellRaw(styleId, cellName);
         if (raw == null || !raw.TrimStart().Equals("Themed", StringComparison.OrdinalIgnoreCase)) return;
+        // 形状显式不填充（FillPattern=0）时，样式链里的 Themed 填充色只是默认值、没有可见底色：
+        // 不能把它当真实填充写进样式（teams 架构图正文块就这样被误染成 accent1 蓝，
+        // 还导致文字对比色误判为白色而整段消失）。
+        if (cellName == "FillForegnd" && CellInt(shape, "FillPattern") == 0) return;
         // 找 QuickStyleFillColor 索引（沿样式链）。QFC=100 表示主题 accent1。
         string? qfc = StyleCellRaw(styleId, "QuickStyleFillColor");
         if (qfc == null && inh != null)
@@ -4528,9 +4532,11 @@ public static class VsdxParser
         if (v is >= 100 and < 107)
         {
             int ci = v - 100;
-            if (_pageVarColorIdx >= 0 && _pageVarColorIdx < ThemeClrVariants.Count)
+            // 页面没写 VariationColorIndex 时按 Visio 默认的变体 0（样式表 "No Style" 也写 0/0）。
+            int vci = _pageVarColorIdx >= 0 ? _pageVarColorIdx : 0;
+            if (vci < ThemeClrVariants.Count)
             {
-                var cols = ThemeClrVariants[_pageVarColorIdx];
+                var cols = ThemeClrVariants[vci];
                 if (ci < cols.Length && !string.IsNullOrEmpty(cols[ci])) return cols[ci];
             }
             return null;
@@ -4651,27 +4657,42 @@ public static class VsdxParser
     /// </summary>
     private static bool TryApplyThemeFont(XElement shape, XElement? masterRoot, Style st)
     {
-        if (!_hasThemeVariants || _pageVarColorIdx < 0 || _pageVarStyleIdx < 0) return false;
+        if (!_hasThemeVariants) return false;
         if (st.TextColor != null) return false;
         var qfm = QsCellInt(shape, masterRoot, "QuickStyleFontMatrix");
         if (qfm == null || ThemeFontStyles.Count == 0)
         {
-            // 没有 FontMatrix：主题文字（Themed，来自 Theme 样式表）+ QuickStyleVariation 的文字
-            // 对比位（bit2）→ 当前变体主色的深色版（EngineeringProblem 的 WD-40 标签 #225B32
-            // = 45B664 的 HSL L×0.5）。
+            // 没有 FontMatrix：主题文字（Themed，来自 Theme 样式表）按 QuickStyleVariation
+            // 的文字对比位着色——bit2 → 当前变体主色的深色版（EngineeringProblem 的 WD-40 标签
+            // #225B32 = 45B664 的 HSL L×0.5），bit4 → 直接用变体主色（orgchart 的
+            // "Executive Staff" 官方 SVG 就是 accent #1ba1e2）。都没有时 THEMEVAL() 就是主题
+            // 文字色 tx1（深色）。
             int qv = CellInt(shape, "QuickStyleVariation") ?? 0;
             var ts = (string?)shape.Attribute("TextStyle")
                      ?? (masterRoot != null ? (string?)masterRoot.Attribute("TextStyle") : null);
-            if ((qv & 2) != 0 && TextChainIsThemed(ts))
+            // 只有形状显式声明不填充（FillPattern=0）时，主题才负责文字色；有填充的形状
+            //（rdf_sample 的 subject 蓝底白字）保留 null，交给后面的对比色逻辑。
+            bool explicitNoFill = CellInt(shape, "FillPattern") == 0;
+            if (masterRoot == null && (qv & 6) != 0 && TextChainIsThemed(ts) && explicitNoFill)
             {
                 var acc = ThemeQuickColor(100);
                 if (acc != null)
                 {
-                    st.TextColor = ApplyThemeMods(acc, new[] { ("lumMod", 0.5) });
+                    st.TextColor = (qv & 4) != 0
+                        ? acc
+                        : ApplyThemeMods(acc, new[] { ("lumMod", 0.5) });
                     if (Trace)
-                        Console.Error.WriteLine($"  [qs-font] ID={shape.Attribute("ID")?.Value} themed-dark={st.TextColor}");
+                        Console.Error.WriteLine($"  [qs-font] ID={shape.Attribute("ID")?.Value} themed={st.TextColor} qv={qv}");
                     return true;
                 }
+            }
+            else if (masterRoot == null && (qv & 6) == 0 && TextChainIsThemed(ts) && explicitNoFill)
+            {
+                // 没有文字对比位、也没有底色：THEMEVAL() 回落到主题文字色 tx1（深色）。
+                st.TextColor = ThemeDk1;
+                if (Trace)
+                    Console.Error.WriteLine($"  [qs-font] ID={shape.Attribute("ID")?.Value} themed-tx1={st.TextColor} qv={qv}");
+                return true;
             }
             return false;
         }
@@ -4680,9 +4701,10 @@ public static class VsdxParser
         {
             fi = 0;
             int vi = qfm.Value - 100;
-            if (_pageVarStyleIdx < ThemeStyleVariants.Count)
+            int vsi = _pageVarStyleIdx >= 0 ? _pageVarStyleIdx : 0;   // 缺省变体 0
+            if (vsi < ThemeStyleVariants.Count)
             {
-                var arr = ThemeStyleVariants[_pageVarStyleIdx];
+                var arr = ThemeStyleVariants[vsi];
                 if (vi >= 0 && vi < arr.Length) fi = arr[vi][3];
             }
         }
