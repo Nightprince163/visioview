@@ -1464,6 +1464,34 @@ public static class VsdxParser
     }
 
     /// <summary>
+    /// 解析 PolylineTo 行 A 单元格的 POLYLINE(x,y,x,y,...) 折线顶点。
+    /// Visio/Excel 导入的地图（EuropeWeather2 等）把整条国界轮廓压缩进这一个公式，
+    /// 坐标是相对形状左下角的归一化比例（0..1），乘形状宽高还原为本地英寸坐标。
+    /// 实例行的 A 常被标成 F="Inh" 且缺省，需从母版同行（altRow）取回公式。
+    /// </summary>
+    private static List<(double X, double Y)> ParsePolylinePoints(XElement row, double w, double h,
+        XElement? altRow = null)
+    {
+        var res = new List<(double X, double Y)>();
+        XElement? cell = row.Elements().FirstOrDefault(c =>
+            c.Name.LocalName == "Cell" && (string?)c.Attribute("N") == "A");
+        cell ??= altRow?.Elements().FirstOrDefault(c =>
+            c.Name.LocalName == "Cell" && (string?)c.Attribute("N") == "A");
+        var raw = (string?)cell?.Attribute("V") ?? (string?)cell?.Attribute("F");
+        if (raw == null || !raw.Contains("POLYLINE", StringComparison.OrdinalIgnoreCase)) return res;
+
+        var nums = new List<double>();
+        foreach (Match m in Regex.Matches(raw, @"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"))
+            if (double.TryParse(m.Value, NF, CultureInfo.InvariantCulture, out var d)) nums.Add(d);
+        // 首点 (0,0) 是语法占位（表示"从上一 MoveTo 继续"），不是真实顶点：
+        // 保留它会从形状左下角拉一条斜线到真正轮廓（EuropeWeather2 各国都有）。
+        int start = (nums.Count >= 2 && Math.Abs(nums[0]) < 1e-9 && Math.Abs(nums[1]) < 1e-9) ? 2 : 0;
+        for (int i = start; i + 1 < nums.Count; i += 2)
+            res.Add((nums[i] * w, nums[i + 1] * h));
+        return res;
+    }
+
+    /// <summary>
     /// 曲线连接线渲染。Visio 的 1-D 形状 Geometry 以 Begin 点为本地原点，
     /// (Width, Height) 恰好对应 End 点，因此本地坐标 → 页面坐标只需平移 Begin。
     /// 用 NURBS 控制点拟合一条三次贝塞尔（端点严格落在 End 上），再按曲线末端切线补箭头。
@@ -3072,14 +3100,39 @@ public static class VsdxParser
                         curX = ex; curY = ey;
                         break;
                     }
-                    case "InfiniteLine":
                     case "PolylineTo":
+                    {
+                        // 地图类文档把整条轮廓压缩进 A 单元格的 POLYLINE(...) 公式
+                        //（EuropeWeather2 的每个国家）；顶点是相对形状左下角的 0..1 归一化比例。
+                        // 实例行 A 常缺省，回退母版同行取回。解析成功则逐点连线，
+                        // 否则退回默认行为（X/Y 终点）。
+                        var poly = ParsePolylinePoints(row, gw, gh, mrow);
+                        if (poly.Count >= 2)
+                        {
+                            // 用 _Move 起新子路径：前面 MoveTo 产生的孤立点不应连到轮廓首点。
+                            for (int k = 0; k < poly.Count; k++)
+                            {
+                                ToScreen(poly[k].X, poly[k].Y, out var psx, out var psy);
+                                path.Commands.Add(k == 0 ? new _Move(psx, psy) : new _Line(psx, psy));
+                            }
+                            curX = poly[^1].X; curY = poly[^1].Y;
+                        }
+                        else
+                        {
+                            double fx = RowDim(row, "X", shape, curX, mrow, inh), fy = RowDim(row, "Y", shape, curY, mrow, inh);
+                            ToScreen(fx, fy, out var fx2b, out var fy2b);
+                            path.Commands.Add(new _Line(fx2b, fy2b));
+                            curX = fx; curY = fy;
+                        }
+                        break;
+                    }
+                    case "InfiniteLine":
                     case "SplineStart":
                     case "SplineKnot":
-                        double fx = RowDim(row, "X", shape, curX, mrow, inh), fy = RowDim(row, "Y", shape, curY, mrow, inh);
-                        ToScreen(fx, fy, out var fx2b, out var fy2b);
-                        path.Commands.Add(new _Line(fx2b, fy2b));
-                        curX = fx; curY = fy;
+                        double gx = RowDim(row, "X", shape, curX, mrow, inh), gy = RowDim(row, "Y", shape, curY, mrow, inh);
+                        ToScreen(gx, gy, out var gx2b, out var gy2b);
+                        path.Commands.Add(new _Line(gx2b, gy2b));
+                        curX = gx; curY = gy;
                         break;
                     default:
                         break;
@@ -3109,12 +3162,22 @@ public static class VsdxParser
             built.Add(path);
         }
 
-        // 同一形状的多个 Geometry 段若样式完全一致、且其中含 Ellipse 段，则是一个
-        // 复合轮廓（地球网格面板 + 圆盘、设备面板开孔等）。Visio 按 even-odd 把
-        // 重叠部分镂空；逐段绘制会让最后画的圆盘整块盖住面板。
+        // 同一形状的多个 Geometry 段若样式完全一致、且构成一个复合轮廓，则按 even-odd
+        // 合并成一个 PathGeometry：重叠/嵌套部分镂空，逐段绘制会让内层整块盖住外层。
+        // 两类复合轮廓：
+        //  ① 含 Ellipse 段（地球网格面板 + 圆盘、设备面板开孔等）——旧规则；
+        //  ② 多个闭合多边形段存在 bbox 嵌套（地图河流：外轮廓套着内部岛/支流，如
+        //     christmas-markt 的多瑙河面）。各段单独填充会把嵌套区域整块填成实心，
+        //     svgpublish 的做法是把它们合成一个 path 用 even-odd，只剩细河道。
+        // 必须有「嵌套」或「Ellipse」证据才合并，避免把多个并列的独立实心形状误合并成
+        // even-odd（那样它们之间的重叠会被错误镂空）。
         bool hasEllipseSection = geomSections.Any(sec =>
             sec.Elements().Any(e => e.Name.LocalName == "Row" && (string?)e.Attribute("T") == "Ellipse"));
-        if (built.Count > 1 && hasEllipseSection && built.All(p => SameGeometryStyle(p, built[0])))
+        // 限定外层段命令数 ≥ 100：地图河流每段有数百上千顶点，普通 UI 图标/矩形嵌套
+        // 只有几个顶点，不触发——避免误把它们的内部镂空出橙红三角（m365-ediscovery 中招）。
+        bool nestedPolygons = built.Count > 1 && built.All(p => p.Fill != null && IsClosedPath(p.Commands)) &&
+            HasNestedBounds(built, minOuterCommands: 100);
+        if (built.Count > 1 && (hasEllipseSection || nestedPolygons) && built.All(p => SameGeometryStyle(p, built[0])))
         {
             var merged = built[0];
             for (int i = 1; i < built.Count; i++)
@@ -3136,6 +3199,37 @@ public static class VsdxParser
         {
             foreach (var p in built) page.Drawables.Add(p);
         }
+    }
+
+    /// <summary>
+    /// 多个闭合几何段是否存在 bbox 嵌套（一个段的包围盒完全落在另一个段内）。
+    /// 这是复合轮廓（河流外轮廓套内部岛/支流、甜甜圈）的特征：这类段必须按 even-odd
+    /// 合并成一个路径，否则内层被单独填充会盖成实心块。并列的独立形状 bbox 互不
+    /// 包含，返回 false，不会被误合并。
+    /// </summary>
+    private static bool HasNestedBounds(IReadOnlyList<PathDrawable> paths, int minOuterCommands = 0)
+    {
+        for (int i = 0; i < paths.Count; i++)
+        {
+            var a = paths[i];
+            if (!a.HasBounds) continue;
+            for (int j = 0; j < paths.Count; j++)
+            {
+                if (i == j) continue;
+                var b = paths[j];
+                if (!b.HasBounds) continue;
+                // 外层必须是复杂轮廓（命令数够多），排除只有几个顶点的 UI 图标/矩形
+                if (b.Commands.Count < minOuterCommands) continue;
+                // a 完全在 b 内（留一点容差应对浮点误差），且 a 明显更小（避免等大互相判定）
+                double tol = 1e-4;
+                if (a.MinX >= b.MinX - tol && a.MaxX <= b.MaxX + tol &&
+                    a.MinY >= b.MinY - tol && a.MaxY <= b.MaxY + tol &&
+                    ((b.MaxX - b.MinX) - (a.MaxX - a.MinX) > tol ||
+                     (b.MaxY - b.MinY) - (a.MaxY - a.MinY) > tol))
+                    return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>两个 Geometry 段是否使用完全相同的填充/描边样式（可安全合并为复合路径）。</summary>
@@ -3796,6 +3890,24 @@ public static class VsdxParser
                         var q1 = M.Apply(c1x, c1y); acc.Include(q1.X, q1.Y);
                         var q2 = M.Apply(c2x, c2y); acc.Include(q2.X, q2.Y);
                         (x, y) = (curX, curY); break;
+                    }
+                    case "PolylineTo":
+                    {
+                        // 地图国界：A=POLYLINE(...) 的归一化顶点决定真实轮廓，
+                        // 必须计入包围盒，否则 NormalizePage 居中/内容导出会错。
+                        var pp = ParsePolylinePoints(row, gw, gh);
+                        if (pp.Count >= 2)
+                        {
+                            foreach (var (px, py) in pp)
+                            {
+                                var q = M.Apply(px, py);
+                                acc.Include(q.X, q.Y);
+                            }
+                            curX = pp[^1].X; curY = pp[^1].Y;
+                            x = curX; y = curY; break;
+                        }
+                        x = RowDim(row, "X", shape, 0); y = RowDim(row, "Y", shape, 0);
+                        curX = x; curY = y; break;
                     }
                     case "ArcTo":
                     case "EllipticalArcTo":
