@@ -21,6 +21,17 @@ public partial class MainWindow : Window
     private Point _panStart;
     private double _tx0, _ty0;
 
+    // 背景网格（默认关闭）
+    private bool _showGrid;
+    private Canvas? _pageCanvas;
+    private System.Windows.Shapes.Path? _gridPath;       // 细网格（很淡）
+    private System.Windows.Shapes.Path? _gridMajorPath;  // 主干线（稍深，每 5 格一条）
+    private double _gridStep = -1;
+    private const int GridMajorEvery = 5;
+    private const double GridMinPx = 9;    // 屏幕上细网格最小间距（像素），低于此值就换更大精度
+    private static readonly double[] GridStepsInch =
+        { 0.01, 0.02, 0.05, 0.1, 0.125, 0.2, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100 };
+
     public MainWindow()
     {
         InitializeComponent();
@@ -169,8 +180,89 @@ public partial class MainWindow : Window
         var page = _scene.Pages[_currentPage];
         SceneCanvas.Children.Clear();
         var cv = WpfRenderer.Build(page);
+        // 网格层放在页面最底层（白色背景之上、内容之下）
+        _gridPath = NewGridPath(Color.FromRgb(0xF0, 0xF0, 0xF0));
+        _gridMajorPath = NewGridPath(Color.FromRgb(0xE2, 0xE2, 0xE2));
+        _gridStep = -1;
+        cv.Children.Insert(0, _gridMajorPath);
+        cv.Children.Insert(0, _gridPath);
+        _pageCanvas = cv;
         SceneCanvas.Children.Add(cv);
         Fit();
+    }
+
+    private static System.Windows.Shapes.Path NewGridPath(Color color) => new()
+    {
+        Stroke = new SolidColorBrush(color),
+        IsHitTestVisible = false,
+        SnapsToDevicePixels = true,
+        Visibility = Visibility.Collapsed,
+    };
+
+    private void UpdateGrid()
+    {
+        if (_gridPath == null || _gridMajorPath == null || _pageCanvas == null || _scene == null) return;
+        if (!_showGrid)
+        {
+            _gridPath.Visibility = Visibility.Collapsed;
+            _gridMajorPath.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var page = _scene.Pages[_currentPage];
+        double pxPerInch = 96 * _zoom;
+
+        // 根据当前缩放挑选合适的网格精度，保证屏幕上网格不会过密
+        double step = GridStepsInch[^1];
+        foreach (var s in GridStepsInch)
+        {
+            if (s * pxPerInch >= GridMinPx) { step = s; break; }
+        }
+
+        if (step != _gridStep)
+        {
+            var minor = new StreamGeometry();
+            var major = new StreamGeometry();
+            using (var cm = minor.Open())
+            using (var cM = major.Open())
+            {
+                double w = page.Width, h = page.Height;
+                int i = 0;
+                for (double x = 0; x <= w + 1e-9; x += step, i++)
+                {
+                    double xx = Math.Min(x, w);
+                    var ctx = i % GridMajorEvery == 0 ? cM : cm;
+                    ctx.BeginFigure(new Point(xx, 0), false, false);
+                    ctx.LineTo(new Point(xx, h), true, false);
+                }
+                i = 0;
+                for (double y = 0; y <= h + 1e-9; y += step, i++)
+                {
+                    double yy = Math.Min(y, h);
+                    var ctx = i % GridMajorEvery == 0 ? cM : cm;
+                    ctx.BeginFigure(new Point(0, yy), false, false);
+                    ctx.LineTo(new Point(w, yy), true, false);
+                }
+            }
+            minor.Freeze();
+            major.Freeze();
+            _gridPath.Data = minor;
+            _gridMajorPath.Data = major;
+            _gridStep = step;
+        }
+
+        // 线宽换算成 1 设备像素，不随缩放变粗变细
+        double thickness = Math.Max(1.0 / pxPerInch, 0.0001);
+        _gridPath.StrokeThickness = thickness;
+        _gridMajorPath.StrokeThickness = thickness;
+        _gridPath.Visibility = Visibility.Visible;
+        _gridMajorPath.Visibility = Visibility.Visible;
+    }
+
+    private void ShowGrid_Changed(object sender, RoutedEventArgs e)
+    {
+        _showGrid = ShowGridCheck.IsChecked == true;
+        UpdateGrid();
     }
 
     // ---------------- 视图变换 ----------------
@@ -188,6 +280,7 @@ public partial class MainWindow : Window
             var p = _scene.Pages[_currentPage];
             InfoLabel.Text = $"页面 {_currentPage + 1}/{_scene.Pages.Count}  ·  {p.Width:0.##} × {p.Height:0.##} in";
         }
+        UpdateGrid();
     }
 
     private void Fit()

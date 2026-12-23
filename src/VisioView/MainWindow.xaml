@@ -33,6 +33,9 @@
             <TextBlock Text="页面:" VerticalAlignment="Center" Margin="6,0,2,0"/>
             <ComboBox Name="PageCombo" Width="160" SelectionChanged="PageCombo_SelectionChanged" DisplayMemberPath="Name"/>
             <Separator/>
+            <CheckBox Name="ShowGridCheck" Content="显示网格" VerticalAlignment="Center" Margin="4,0,0,0"
+                      IsChecked="False" Checked="ShowGrid_Changed" Unchecked="ShowGrid_Changed"/>
+            <Separator/>
             <TextBlock Name="InfoLabel" VerticalAlignment="Center" Margin="8,0,0,0" Foreground="#555"/>
         </ToolBar>
 
