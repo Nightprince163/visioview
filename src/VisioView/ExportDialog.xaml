@@ -33,7 +33,9 @@
             <ComboBoxItem Tag="4" Content="4×（384 DPI）"/>
         </ComboBox>
 
-        <CheckBox Name="AlphaCb" Content="透明背景（仅 PNG）" Margin="4,0,0,12"/>
+        <CheckBox Name="AlphaCb" Content="透明背景（仅 PNG）" Margin="4,0,0,8"/>
+        <CheckBox Name="AnnotationsCb" Content="包含当前页标记" Margin="4,0,0,12"
+                  Checked="Option_Changed" Unchecked="Option_Changed"/>
 
         <Border Background="#F4F6F8" CornerRadius="4" Padding="10,8">
             <TextBlock Name="SizeText" Text="输出尺寸：—" Foreground="#333"/>

@@ -10,18 +10,23 @@ public partial class ExportDialog : Window
 {
     private readonly PageScene _page;
     private readonly Canvas _arranged;
+    private readonly IReadOnlyList<AnnotationItem> _annotations;
     private bool _ready;   // XAML 里的 Checked 会在 InitializeComponent 期间就触发，先挡掉
 
     public ExportFormat Format { get; private set; } = ExportFormat.Png;
     public ExportRange Range { get; private set; } = ExportRange.FullPage;
     public double Scale { get; private set; } = 2;
     public bool Transparent { get; private set; }
+    public bool IncludeAnnotations { get; private set; }
 
-    public ExportDialog(PageScene page, Canvas arranged)
+    public ExportDialog(PageScene page, Canvas arranged, IReadOnlyList<AnnotationItem> annotations)
     {
         _page = page;
         _arranged = arranged;
+        _annotations = annotations;
         InitializeComponent();
+        AnnotationsCb.IsEnabled = annotations.Count > 0;
+        AnnotationsCb.IsChecked = annotations.Count > 0;
         _ready = true;
         UpdatePreview();
     }
@@ -53,7 +58,8 @@ public partial class ExportDialog : Window
             ? "仅内容区域会把四周空白裁掉，导出到图形边界为止。"
             : "整页画布按 Visio 页面尺寸导出，四周空白一并保留。";
 
-        var (w, h) = ImageExporter.PredictSize(_page, CurrentRange, SelectedScale, _arranged);
+        var (w, h) = ImageExporter.PredictSize(_page, CurrentRange, SelectedScale, _arranged,
+            AnnotationsCb.IsChecked == true ? _annotations : null);
         SizeText.Text = $"输出尺寸：{w} × {h} px";
 
         if ((long)w * h > ImageExporter.MaxPixels || w > 16000 || h > 16000)
@@ -70,8 +76,10 @@ public partial class ExportDialog : Window
         Range = CurrentRange;
         Scale = SelectedScale;
         Transparent = AlphaCb.IsChecked == true && Format == ExportFormat.Png;
+        IncludeAnnotations = AnnotationsCb.IsChecked == true && _annotations.Count > 0;
 
-        var (w, h) = ImageExporter.PredictSize(_page, Range, Scale, _arranged);
+        var (w, h) = ImageExporter.PredictSize(_page, Range, Scale, _arranged,
+            IncludeAnnotations ? _annotations : null);
         if ((long)w * h > ImageExporter.MaxPixels || w > 16000 || h > 16000)
         {
             MessageBox.Show(

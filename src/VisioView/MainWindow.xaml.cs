@@ -35,15 +35,24 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        InitializeAnnotations();
         Viewport.MouseWheel += Viewport_MouseWheel;
         Viewport.MouseLeftButtonDown += Viewport_MouseLeftButtonDown;
+        Viewport.MouseDown += (_, e) =>
+        {
+            if (e.ChangedButton == MouseButton.Middle) Viewport_MouseMiddleButtonDown(this, e);
+        };
         Viewport.MouseMove += Viewport_MouseMove;
         Viewport.MouseLeftButtonUp += Viewport_MouseLeftButtonUp;
+        Viewport.MouseUp += (_, e) => { if (e.ChangedButton == MouseButton.Middle) EndPan(); };
         Viewport.MouseLeave += (_, _) => { if (_panning) EndPan(); };
+        PreviewKeyUp += (_, e) => { if (e.Key == Key.Space) UpdateViewportCursor(); };
+        Deactivated += (_, _) => { CancelAnnotationDraft(); EndPan(); };
 
         // Ctrl+E 导出图片（InputGestureText 只负责显示，实际按键在这里接）
         PreviewKeyDown += (_, e) =>
         {
+            if (HandleAnnotationKeyDown(e)) return;
             if (e.Key == Key.E && Keyboard.Modifiers == ModifierKeys.Control)
             {
                 Export_Click(this, new RoutedEventArgs());
@@ -158,6 +167,7 @@ public partial class MainWindow : Window
                 MessageBox.Show("未能从文件中解析出任何页面。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
+            ResetAnnotations();
             PageCombo.ItemsSource = _scene.Pages;
             PageCombo.SelectedIndex = 0;
             _currentPage = 0;
@@ -188,6 +198,7 @@ public partial class MainWindow : Window
         cv.Children.Insert(0, _gridPath);
         _pageCanvas = cv;
         SceneCanvas.Children.Add(cv);
+        PrepareAnnotationsForPage(page);
         Fit();
     }
 
@@ -333,7 +344,7 @@ public partial class MainWindow : Window
 
     private void Viewport_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (_scene == null) return;
+        if (_scene == null || TryBeginAnnotation(e)) return;
         _panning = true;
         _panStart = e.GetPosition(Viewport);
         _tx0 = _tx; _ty0 = _ty;
@@ -343,21 +354,24 @@ public partial class MainWindow : Window
 
     private void Viewport_MouseMove(object sender, MouseEventArgs e)
     {
-        if (!_panning) return;
+        if (MoveAnnotation(e) || !_panning) return;
         var p = e.GetPosition(Viewport);
         _tx = _tx0 + (p.X - _panStart.X);
         _ty = _ty0 + (p.Y - _panStart.Y);
         ApplyTransform();
     }
 
-    private void Viewport_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) => EndPan();
+    private void Viewport_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!FinishAnnotation(e)) EndPan();
+    }
 
     private void EndPan()
     {
         if (!_panning) return;
         _panning = false;
-        Viewport.ReleaseMouseCapture();
-        Viewport.Cursor = Cursors.Cross;
+        if (Viewport.IsMouseCaptured) Viewport.ReleaseMouseCapture();
+        UpdateViewportCursor();
     }
 
     // ---------------- 菜单 / 工具栏 ----------------
@@ -395,7 +409,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dlg = new ExportDialog(page, arranged) { Owner = this };
+        var annotations = GetCurrentAnnotations();
+        var dlg = new ExportDialog(page, arranged, annotations) { Owner = this };
         if (dlg.ShowDialog() != true) return;
 
         bool isPng = dlg.Format == ExportFormat.Png;
@@ -409,10 +424,12 @@ public partial class MainWindow : Window
         };
         if (sfd.ShowDialog() != true) return;
 
-        var (w, h) = ImageExporter.PredictSize(page, dlg.Range, dlg.Scale, arranged);
+        var includedAnnotations = dlg.IncludeAnnotations ? annotations : null;
+        var (w, h) = ImageExporter.PredictSize(page, dlg.Range, dlg.Scale, arranged, includedAnnotations);
         try
         {
-            ImageExporter.Export(page, arranged, sfd.FileName, dlg.Format, dlg.Range, dlg.Scale, dlg.Transparent);
+            ImageExporter.Export(page, arranged, sfd.FileName, dlg.Format, dlg.Range, dlg.Scale,
+                dlg.Transparent, includedAnnotations);
             StatusText.Text = $"已导出：{System.IO.Path.GetFileName(sfd.FileName)}（{w} × {h} px）";
 
             if (MessageBox.Show($"已导出到：\n{sfd.FileName}\n\n尺寸 {w} × {h} px。是否打开所在文件夹？",

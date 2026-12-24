@@ -41,7 +41,8 @@ public static class ImageExporter
     /// 注意不能对 canvas 调 GetDescendantBounds —— 它会把画布自身的白底（整页大小）
     /// 一起并进来，结果永远等于页面尺寸。必须逐个取子元素再变换到画布坐标。
     /// </summary>
-    public static Rect GetContentBounds(Canvas arranged, PageScene page)
+    public static Rect GetContentBounds(Canvas arranged, PageScene page,
+        IReadOnlyList<AnnotationItem>? annotations = null)
     {
         Rect? acc = null;
         foreach (UIElement child in arranged.Children)
@@ -53,6 +54,18 @@ public static class ImageExporter
             acc = acc.HasValue ? Rect.Union(acc.Value, rb) : rb;
         }
 
+        if (annotations != null)
+        {
+            var pageRect = new Rect(0, 0, page.Width, page.Height);
+            foreach (var item in annotations)
+            {
+                var b = AnnotationRenderer.GetBounds(item);
+                b.Intersect(pageRect); // 交互叠加层同样按页面边缘裁切
+                if (b.IsEmpty || b.Width <= 0 || b.Height <= 0) continue;
+                acc = acc.HasValue ? Rect.Union(acc.Value, b) : b;
+            }
+        }
+
         if (acc == null || acc.Value.Width <= 0 || acc.Value.Height <= 0)
             return new Rect(0, 0, page.Width, page.Height);
 
@@ -62,11 +75,12 @@ public static class ImageExporter
     }
 
     /// <summary>计算导出后的像素尺寸（供界面实时预览）。</summary>
-    public static (int W, int H) PredictSize(PageScene page, ExportRange range, double scale, Canvas? arranged = null)
+    public static (int W, int H) PredictSize(PageScene page, ExportRange range, double scale,
+        Canvas? arranged = null, IReadOnlyList<AnnotationItem>? annotations = null)
     {
         var src = new Rect(0, 0, page.Width, page.Height);
         if (range == ExportRange.Content && arranged != null)
-            src = GetContentBounds(arranged, page);
+            src = GetContentBounds(arranged, page, annotations);
         double ppi = 96 * scale;   // 画布单位是英寸，1 英寸 = 96 像素
         return (Math.Max(1, (int)Math.Ceiling(src.Width * ppi)),
                 Math.Max(1, (int)Math.Ceiling(src.Height * ppi)));
@@ -77,10 +91,14 @@ public static class ImageExporter
     /// transparent 仅对 PNG 生效（JPEG 没有 alpha 通道）。
     /// </summary>
     public static void Export(PageScene page, Canvas arranged, string path,
-                              ExportFormat format, ExportRange range, double scale, bool transparent)
+                              ExportFormat format, ExportRange range, double scale, bool transparent,
+                              IReadOnlyList<AnnotationItem>? annotations = null)
     {
+        if (annotations is { Count: > 0 })
+            arranged.Children.Add(AnnotationRenderer.BuildCanvas(page, annotations, interactive: false));
+
         var src = new Rect(0, 0, page.Width, page.Height);
-        if (range == ExportRange.Content) src = GetContentBounds(arranged, page);
+        if (range == ExportRange.Content) src = GetContentBounds(arranged, page, annotations);
 
         double ppi = 96 * scale;   // 目标分辨率：每英寸多少个像素
         const double DipPerInch = 96;

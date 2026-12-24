@@ -189,12 +189,15 @@ public static class WpfRenderer
     private static void AddTabbedText(Canvas host, TextDrawable t)
     {
         double lineH = t.FontSize * 1.2;
+        double avail = double.IsNaN(host.Width) || host.Width <= 0 ? 0 : host.Width;
         var stops = t.TabStops!;
         var lines = t.Text.Replace("\r", "").Split('\n');
+        double y = 0;
         for (int li = 0; li < lines.Length; li++)
         {
             var parts = lines[li].Split('\t');
             double x = 0;
+            double rowH = lineH;
             for (int pi = 0; pi < parts.Length; pi++)
             {
                 if (pi > 0)
@@ -202,10 +205,22 @@ public static class WpfRenderer
                 if (parts[pi].Length == 0) continue;
                 var seg = MakeTextBlock(t, parts[pi]);
                 seg.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                double naturalW = seg.DesiredSize.Width;
+                // 行尾那段文字超出文本框宽度时按 Visio 的方式折行（编号列表 1.\t长句），
+                // 折出的行高撑开后续显式行，避免各行重叠。留 20% 余量同非制表路径。
+                if (avail > 0 && parts.Length == 2 && pi == 1 && avail - x > t.FontSize * 3 &&
+                    naturalW > (avail - x) * 1.2)
+                {
+                    seg.Width = Math.Max(0.01, avail - x);
+                    seg.TextWrapping = TextWrapping.Wrap;
+                    seg.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    rowH = Math.Max(rowH, seg.DesiredSize.Height);
+                }
                 Canvas.SetLeft(seg, x);
-                Canvas.SetTop(seg, li * lineH);
+                Canvas.SetTop(seg, y);
                 host.Children.Add(seg);
             }
+            y += rowH;
         }
     }
 

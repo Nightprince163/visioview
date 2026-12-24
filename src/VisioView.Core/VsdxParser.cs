@@ -2199,6 +2199,15 @@ public static class VsdxParser
     private static double? ParseDim(string? raw)
         => raw != null && double.TryParse(raw, NF, CultureInfo.InvariantCulture, out var d) ? d : null;
 
+    /// <summary>旋转接近 ±90°/±270°（容差 3°）时，形状本地 X/Y 轴与父级/页面轴交叉，
+    /// 实例尺寸/几何回写需要换轴。真斜放的图形（63°、81° 等）不属于这种情况。</summary>
+    private static bool IsQuarterTurn(double angle)
+    {
+        double q = Math.Round(angle / (Math.PI / 2));
+        if (Math.Abs(q % 2) < 0.5) return false; // 仅 ±90°/±270° 等奇数倍，不含 0°/±180°
+        return Math.Abs(angle - q * (Math.PI / 2)) < 3.0 * Math.PI / 180.0;
+    }
+
     /// <summary>旋转 ±90° 或带 HeadingPos 的标题条沿用母版几何，
     /// 不参与实例尺寸/几何回写（回写坐标轴与页面轴交叉，易把标题条拉长）。</summary>
     private static double FlipSign(XElement shape, string name)
@@ -2207,7 +2216,7 @@ public static class VsdxParser
     private static bool SuppressInstanceOverrides(XElement shape)
     {
         double angle = GetDim(shape, "Angle", null, 0);
-        return Math.Abs(Math.Cos(angle)) < 0.5 || IsHeadingShape(shape);
+        return IsQuarterTurn(angle) || IsHeadingShape(shape);
     }
 
     /// <summary>把「实例本地 → 母版本地」的缩放矩阵按形状旋转轴交换。
@@ -2216,7 +2225,7 @@ public static class VsdxParser
     private static Affine LocalScaleInverse(XElement shape, double sx, double sy)
     {
         double angle = GetDim(shape, "Angle", null, 0);
-        bool rotated = Math.Abs(Math.Cos(angle)) < 0.5;
+        bool rotated = IsQuarterTurn(angle);
         return rotated
             ? new Affine(1 / Math.Max(sy, 1e-9), 0, 0, 1 / Math.Max(sx, 1e-9), 0, 0)
             : new Affine(1 / Math.Max(sx, 1e-9), 0, 0, 1 / Math.Max(sy, 1e-9), 0, 0);
@@ -2243,7 +2252,7 @@ public static class VsdxParser
         // 若仍按 X→sx、Y→sy 换算，竖向泳道标题条会被父级 sy 再放大一次
         //（战略经营管理.vsdx 的“阶段”标题条曾被拉成 29in 高）。
         double angle = GetDim(shape, "Angle", null, 0);
-        bool rotated = Math.Abs(Math.Cos(angle)) < 0.5;
+        bool rotated = IsQuarterTurn(angle);
         double sxLocal = rotated ? sy : sx;
         double syLocal = rotated ? sx : sy;
 
@@ -3162,22 +3171,16 @@ public static class VsdxParser
             built.Add(path);
         }
 
-        // 同一形状的多个 Geometry 段若样式完全一致、且构成一个复合轮廓，则按 even-odd
-        // 合并成一个 PathGeometry：重叠/嵌套部分镂空，逐段绘制会让内层整块盖住外层。
-        // 两类复合轮廓：
-        //  ① 含 Ellipse 段（地球网格面板 + 圆盘、设备面板开孔等）——旧规则；
-        //  ② 多个闭合多边形段存在 bbox 嵌套（地图河流：外轮廓套着内部岛/支流，如
-        //     christmas-markt 的多瑙河面）。各段单独填充会把嵌套区域整块填成实心，
-        //     svgpublish 的做法是把它们合成一个 path 用 even-odd，只剩细河道。
-        // 必须有「嵌套」或「Ellipse」证据才合并，避免把多个并列的独立实心形状误合并成
-        // even-odd（那样它们之间的重叠会被错误镂空）。
-        bool hasEllipseSection = geomSections.Any(sec =>
-            sec.Elements().Any(e => e.Name.LocalName == "Row" && (string?)e.Attribute("T") == "Ellipse"));
-        // 限定外层段命令数 ≥ 100：地图河流每段有数百上千顶点，普通 UI 图标/矩形嵌套
-        // 只有几个顶点，不触发——避免误把它们的内部镂空出橙红三角（m365-ediscovery 中招）。
-        bool nestedPolygons = built.Count > 1 && built.All(p => p.Fill != null && IsClosedPath(p.Commands)) &&
-            HasNestedBounds(built, minOuterCommands: 100);
-        if (built.Count > 1 && (hasEllipseSection || nestedPolygons) && built.All(p => SameGeometryStyle(p, built[0])))
+        // 一个形状有多个 Geometry 段时，按 Visio 的「合并形状」语义：这些段是一个复合轮廓
+        // 的子路径，填色按 even-odd 规则统一计算，重叠区域视为轮廓外（镂空）。逐段单独填充
+        // 会让后画的段整块盖住先画的段（地球网格+R圆盘、地图河流外轮廓套内部岛/支流、
+        // 图标外壳套内部图案、CC 徽章等都会出错）。
+        // 只有当各段样式完全一致、都是带填充的闭合轮廓时才能合成一个路径；含开放段或
+        // 不填充段时保持独立（开放段只描边）。
+        bool compoundShape = built.Count > 1 &&
+            built.All(p => p.Fill != null && IsClosedPath(p.Commands)) &&
+            built.All(p => SameGeometryStyle(p, built[0]));
+        if (compoundShape)
         {
             var merged = built[0];
             for (int i = 1; i < built.Count; i++)
@@ -3199,37 +3202,6 @@ public static class VsdxParser
         {
             foreach (var p in built) page.Drawables.Add(p);
         }
-    }
-
-    /// <summary>
-    /// 多个闭合几何段是否存在 bbox 嵌套（一个段的包围盒完全落在另一个段内）。
-    /// 这是复合轮廓（河流外轮廓套内部岛/支流、甜甜圈）的特征：这类段必须按 even-odd
-    /// 合并成一个路径，否则内层被单独填充会盖成实心块。并列的独立形状 bbox 互不
-    /// 包含，返回 false，不会被误合并。
-    /// </summary>
-    private static bool HasNestedBounds(IReadOnlyList<PathDrawable> paths, int minOuterCommands = 0)
-    {
-        for (int i = 0; i < paths.Count; i++)
-        {
-            var a = paths[i];
-            if (!a.HasBounds) continue;
-            for (int j = 0; j < paths.Count; j++)
-            {
-                if (i == j) continue;
-                var b = paths[j];
-                if (!b.HasBounds) continue;
-                // 外层必须是复杂轮廓（命令数够多），排除只有几个顶点的 UI 图标/矩形
-                if (b.Commands.Count < minOuterCommands) continue;
-                // a 完全在 b 内（留一点容差应对浮点误差），且 a 明显更小（避免等大互相判定）
-                double tol = 1e-4;
-                if (a.MinX >= b.MinX - tol && a.MaxX <= b.MaxX + tol &&
-                    a.MinY >= b.MinY - tol && a.MaxY <= b.MaxY + tol &&
-                    ((b.MaxX - b.MinX) - (a.MaxX - a.MinX) > tol ||
-                     (b.MaxY - b.MinY) - (a.MaxY - a.MinY) > tol))
-                    return true;
-            }
-        }
-        return false;
     }
 
     /// <summary>两个 Geometry 段是否使用完全相同的填充/描边样式（可安全合并为复合路径）。</summary>
@@ -3509,6 +3481,8 @@ public static class VsdxParser
             ?? StyleParagraphInt((string?)shape.Attribute("TextStyle"), "HorzAlign")
             ?? (inh != null ? StyleParagraphInt((string?)inh.Attribute("TextStyle"), "HorzAlign") : null)
             ?? 1;
+        // 垂直对齐严格按 Visio TextBlock.VerticalAlign（0=上、1=中、2=下）：它决定文字在
+        // TxtPin/TxtHeight 定义的文本框内的位置，由渲染器按框处理，不按框高做特殊猜测定性。
         td.VerticalAlignment = CellInt(shape, "VerticalAlign") ?? (inh != null ? CellInt(inh, "VerticalAlign") : null) ?? 1;
         var tabStops = ReadTabStops(tabSource ?? shape);
         td.TabStops = tabStops;
@@ -3523,10 +3497,6 @@ public static class VsdxParser
         if (th < 0.01) th = frameH > 0.01 ? frameH : ownH;
         // 文本块是否等于整个形状框（没有显式 TxtHeight，或显式值恰为形状高）。
         bool textBoxFillsShape = thCell < 0.01 || Math.Abs(th - frameH) < 1e-6;
-        // 非表格的矮文本框（标题/标签）回到基线版的垂直居中，避免标题被顶到框外；
-        // db_schema 的区域标签框很高，仍保持 Visio 的顶部对齐。
-        if (tabStops == null && th < 0.8 && td.VerticalAlignment == 0)
-            td.VerticalAlignment = 1;
         if (Math.Abs(rotDeg) < 0.05 && tw > 0.15 && th > 0.01)
         {
             // 文本块以 TxtPin 为中心。当它是整个形状框时，垂直对齐只决定文字在块内的

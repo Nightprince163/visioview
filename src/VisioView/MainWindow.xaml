@@ -4,6 +4,57 @@
         xmlns:local="clr-namespace:VisioView"
         Title="VisioView" Height="720" Width="1100"
         Icon="pack://application:,,,/Assets/VisioView.ico">
+    <Window.Resources>
+        <Style x:Key="AnnotationToggleStyle" TargetType="ToggleButton">
+            <Setter Property="Width" Value="30"/><Setter Property="Height" Value="28"/>
+            <Setter Property="Margin" Value="0.5"/><Setter Property="Padding" Value="3"/>
+            <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                <ControlTemplate TargetType="ToggleButton">
+                    <Border Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="1" CornerRadius="3" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#F0F0F0"/></Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="#E8F0FE"/>
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="#1A73E8"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Opacity" Value="0.35"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="AnnotationButtonStyle" TargetType="Button">
+            <Setter Property="Width" Value="30"/><Setter Property="Height" Value="28"/>
+            <Setter Property="Margin" Value="0.5"/><Setter Property="Padding" Value="3"/>
+            <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="1" CornerRadius="3" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#F0F0F0"/></Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Opacity" Value="0.35"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="AnnotationIconStyle" TargetType="Path">
+            <Setter Property="Width" Value="18"/><Setter Property="Height" Value="18"/>
+            <Setter Property="Stroke" Value="#333"/><Setter Property="StrokeThickness" Value="1.5"/>
+            <Setter Property="StrokeStartLineCap" Value="Round"/><Setter Property="StrokeEndLineCap" Value="Round"/>
+            <Setter Property="StrokeLineJoin" Value="Round"/><Setter Property="Fill" Value="{x:Null}"/>
+            <Setter Property="Stretch" Value="Uniform"/>
+        </Style>
+    </Window.Resources>
     <DockPanel>
         <Menu DockPanel.Dock="Top">
             <MenuItem Header="文件(_F)">
@@ -23,6 +74,11 @@
         </Menu>
 
         <ToolBar DockPanel.Dock="Top" Name="ToolBar1">
+            <CheckBox Name="ShowGridCheck" Content="显示网格" VerticalAlignment="Center"
+                      IsChecked="False" Checked="ShowGrid_Changed" Unchecked="ShowGrid_Changed"/>
+            <Separator/>
+            <ToggleButton Name="MarkModeToggle" Content="标记模式" Click="MarkMode_Click" Padding="7,2" Margin="0,0,4,0"/>
+            <Separator/>
             <Button Content="适应窗口" Click="Fit_Click" Padding="6,2"/>
             <Button Content="实际大小" Click="Actual_Click" Padding="6,2"/>
             <Separator/>
@@ -33,11 +89,66 @@
             <TextBlock Text="页面:" VerticalAlignment="Center" Margin="6,0,2,0"/>
             <ComboBox Name="PageCombo" Width="160" SelectionChanged="PageCombo_SelectionChanged" DisplayMemberPath="Name"/>
             <Separator/>
-            <CheckBox Name="ShowGridCheck" Content="显示网格" VerticalAlignment="Center" Margin="4,0,0,0"
-                      IsChecked="False" Checked="ShowGrid_Changed" Unchecked="ShowGrid_Changed"/>
-            <Separator/>
             <TextBlock Name="InfoLabel" VerticalAlignment="Center" Margin="8,0,0,0" Foreground="#555"/>
         </ToolBar>
+
+        <Border Name="AnnotationToolBar" DockPanel.Dock="Top" Visibility="Collapsed"
+                Background="#FAFAFA" BorderBrush="#DDD" BorderThickness="0,0,0,1" Padding="5,2">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                <ToggleButton Name="ToolRectangleButton" Tag="Rectangle" Click="AnnotationTool_Click" IsChecked="True"
+                              Style="{StaticResource AnnotationToggleStyle}" ToolTip="方框">
+                    <Path Style="{StaticResource AnnotationIconStyle}" Data="M3 3 H17 V17 H3 Z"/>
+                </ToggleButton>
+                <ToggleButton Name="ToolEllipseButton" Tag="Ellipse" Click="AnnotationTool_Click"
+                              Style="{StaticResource AnnotationToggleStyle}" ToolTip="圆框">
+                    <Path Style="{StaticResource AnnotationIconStyle}" Data="M17 10 A7 7 0 1 1 3 10 A7 7 0 1 1 17 10"/>
+                </ToggleButton>
+                <ToggleButton Name="ToolArrowButton" Tag="Arrow" Click="AnnotationTool_Click"
+                              Style="{StaticResource AnnotationToggleStyle}" ToolTip="箭头">
+                    <Path Style="{StaticResource AnnotationIconStyle}" Data="M3 16 L16 4 M10 4 H16 V10"/>
+                </ToggleButton>
+                <ToggleButton Name="ToolLineButton" Tag="Line" Click="AnnotationTool_Click"
+                              Style="{StaticResource AnnotationToggleStyle}" ToolTip="直线">
+                    <Path Style="{StaticResource AnnotationIconStyle}" Data="M3 16 L17 4"/>
+                </ToggleButton>
+                <ToggleButton Name="ToolFreehandButton" Tag="Freehand" Click="AnnotationTool_Click"
+                              Style="{StaticResource AnnotationToggleStyle}" ToolTip="画笔">
+                    <Path Style="{StaticResource AnnotationIconStyle}" Data="M4 14 L5 17 L8 16 L16 8 L12 4 Z M12 4 L14 2 L18 6 L16 8"/>
+                </ToggleButton>
+                <Border Width="1" Height="20" Background="#DDD" Margin="4,0"/>
+                <Button Name="UndoAnnotationButton" Click="UndoAnnotation_Click" IsEnabled="False"
+                        Style="{StaticResource AnnotationButtonStyle}" ToolTip="撤销 Ctrl+Z">
+                    <Path Style="{StaticResource AnnotationIconStyle}" Data="M7 5 L3 9 L7 13 M3 9 H11 C15 9 17 11 17 15"/>
+                </Button>
+                <Button Name="RedoAnnotationButton" Click="RedoAnnotation_Click" IsEnabled="False"
+                        Style="{StaticResource AnnotationButtonStyle}" ToolTip="重做 Ctrl+Y">
+                    <Path Style="{StaticResource AnnotationIconStyle}" Data="M13 5 L17 9 L13 13 M17 9 H9 C5 9 3 11 3 15"/>
+                </Button>
+                <Button Name="ClearAnnotationsButton" Click="ClearAnnotations_Click" IsEnabled="False"
+                        Style="{StaticResource AnnotationButtonStyle}" ToolTip="清空当前页标记（可撤销）">
+                    <Path Style="{StaticResource AnnotationIconStyle}" Data="M4 6 H16 M8 3 H12 L13 6 H7 Z M6 6 L7 17 H13 L14 6 M9 9 V14 M11 9 V14"/>
+                </Button>
+                <Border Width="1" Height="20" Background="#DDD" Margin="4,0"/>
+                <ToggleButton Name="ThicknessThinButton" Tag="2" Click="AnnotationThickness_Click"
+                              Style="{StaticResource AnnotationToggleStyle}" ToolTip="细线">
+                    <Ellipse Width="4" Height="4" Fill="#333"/>
+                </ToggleButton>
+                <ToggleButton Name="ThicknessMediumButton" Tag="4" Click="AnnotationThickness_Click" IsChecked="True"
+                              Style="{StaticResource AnnotationToggleStyle}" ToolTip="中线">
+                    <Ellipse Width="7" Height="7" Fill="#333"/>
+                </ToggleButton>
+                <ToggleButton Name="ThicknessThickButton" Tag="6" Click="AnnotationThickness_Click"
+                              Style="{StaticResource AnnotationToggleStyle}" ToolTip="粗线">
+                    <Ellipse Width="10" Height="10" Fill="#333"/>
+                </ToggleButton>
+                <Border Width="1" Height="20" Background="#DDD" Margin="4,0"/>
+                <Border Width="30" Height="30" Padding="2" Background="#E8F0FE" BorderBrush="#1A73E8"
+                        BorderThickness="1" CornerRadius="3" ToolTip="当前颜色" Margin="0,0,4,0">
+                    <Border Name="CurrentColorSwatch" Background="#FF0000" BorderBrush="#777" BorderThickness="1"/>
+                </Border>
+                <UniformGrid Name="ColorPalette" Rows="1" Columns="12" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+            </StackPanel>
+        </Border>
 
         <StatusBar DockPanel.Dock="Bottom">
             <StatusBarItem DockPanel.Dock="Right">
@@ -50,7 +161,7 @@
             </StatusBarItem>
         </StatusBar>
 
-        <Border Name="Viewport" Background="#EDEDED" ClipToBounds="True"
+        <Border Name="Viewport" Background="#EDEDED" ClipToBounds="True" Focusable="True"
                 AllowDrop="True" Drop="Viewport_Drop" DragOver="Viewport_DragOver">
             <Canvas Name="SceneCanvas" Background="White">
                 <Canvas.RenderTransform>
